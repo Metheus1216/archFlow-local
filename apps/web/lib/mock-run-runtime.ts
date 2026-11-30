@@ -63,6 +63,7 @@ export type MockRunDriver = {
   generateExtras?: (
     input: AgentExtrasInput,
     signal: AbortSignal,
+    hasGraph: boolean,
   ) => Promise<AgentExtras>;
 };
 
@@ -363,19 +364,21 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
     userId: string,
     runId: string,
     turn: AgentTurn,
-    text: string,
+    result: Extract<AgentTurnResult, { status: "succeeded" }>,
     startTitle: string,
   ) => {
     if (!driver.generateExtras) return;
+    const graph = result.graph ?? turn.referencedGraph?.graph ?? turn.draftGraph;
     let extras: AgentExtras = { title: null, suggestedQuestions: [] };
     try {
       extras = await driver.generateExtras(
         {
           userInput: turn.input,
-          assistantText: text,
+          assistantText: result.text,
           includeTitle: startTitle === DEFAULT_TITLE,
         },
         AbortSignal.timeout(EXTRAS_TIMEOUT_MS),
+        Boolean(graph?.nodes.length),
       );
     } catch {
       console.warn("本地运行辅助内容生成失败", runId);
@@ -604,7 +607,7 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
           userId,
           readyRunId,
           claim.turn,
-          result.text,
+          result,
           claim.title,
         );
       }

@@ -14,6 +14,8 @@ import type {
 } from "@arch-flow/shared";
 import { BrandMark } from "@/components/logo";
 import { Button } from "@/components/ui/button";
+import { FORMAL_API_ENABLED } from "@/lib/api-client";
+import { FIXTURE_GRAPH_QUESTIONS } from "@/lib/fixture-graph-questions";
 import { cn } from "@/lib/utils";
 import { activeRunQueryKey, projectQueryKey } from "@/lib/query-keys";
 import { isRunInProgress } from "@/lib/run-view";
@@ -139,10 +141,18 @@ export const ChatPanel = ({
   const runMessage = messages.find(
     ({ id }) => id === generation.handle?.assistantMessageId,
   );
+  const availableGraph = runMessage?.graphSnapshot ?? conversation.data?.draftGraph;
   const suggestionMessage = generation.handle ? runMessage : messages.at(-1);
+  const questions = suggestionMessage?.metadata?.suggestedQuestions ?? [];
+  const fixtureQuestionsWithoutGraph =
+    !FORMAL_API_ENABLED &&
+    !availableGraph?.nodes.length &&
+    questions.length === FIXTURE_GRAPH_QUESTIONS.length &&
+    FIXTURE_GRAPH_QUESTIONS.every((question, index) => question === questions[index]);
   const suggestions =
-    !generation.handle || generation.status === "succeeded"
-      ? (suggestionMessage?.metadata?.suggestedQuestions ?? [])
+    !fixtureQuestionsWithoutGraph &&
+    (!generation.handle || generation.status === "succeeded")
+      ? questions
       : [];
   const isLoading = conversation.isPending || messagesQuery.isPending;
   const isError = conversation.isLoadingError || messagesQuery.isLoadingError;
@@ -164,6 +174,13 @@ export const ChatPanel = ({
     !isBusy &&
     !isRunning &&
     (generation.status !== "waiting_input" || Boolean(waitingCard));
+  const showGenerateGraph =
+    conversation.data &&
+    !isLoading &&
+    !isError &&
+    !availableGraph?.nodes.length &&
+    !waitingCard &&
+    !selectedGraph;
 
   useLayoutEffect(() => {
     activeVisit.current = visit;
@@ -803,6 +820,18 @@ export const ChatPanel = ({
               className="arch-scrollbar w-full resize-none overflow-y-auto bg-transparent text-[13px] leading-6 text-foreground outline-none placeholder:text-muted-foreground/70"
             />
             <div className="mt-2 flex items-center justify-end gap-2">
+              {showGenerateGraph && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mr-auto"
+                  disabled={!canSubmit}
+                  onClick={() => submit("生成架构图")}
+                >
+                  生成架构图
+                </Button>
+              )}
               {generation.handle &&
                 (isRunning || generation.status === "waiting_input") && (
                   <Button

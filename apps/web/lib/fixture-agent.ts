@@ -20,6 +20,7 @@ import {
 } from "./mock-knowledge-search";
 import { MockRunError } from "./mock-run-data";
 import type { MockRunDriver } from "./mock-run-runtime";
+import { FIXTURE_GRAPH_QUESTIONS } from "./fixture-graph-questions";
 
 const CHUNK_DELAY_MS = 450;
 const GRAPH_REQUEST = /架构|图|画布|\b(?:diagram|graph|architecture)\b/iu;
@@ -31,6 +32,8 @@ const READ_ONLY =
   /(?:只|仅)(?:想|需要)?(?:解释|说明)|(?:不要|不用|无需|请勿|别)(?:再|去)?(?:修改|改动|编辑|添加|增加|加上?|调整|接入)(?:当前)?(?:架构图|画布|缓存)|\b(?:do not|don't)\s+(?:edit|modify|change|add)\b/iu;
 const CREATE_GRAPH =
   /^(?:(?:请\s*)?(?:帮我\s*)?(?:(?:给|为).+?)?(?:生成|画|绘制|设计|规划)|(?:please\s+)?(?:draw|generate|design)\b)/iu;
+const NAMED_GRAPH_REQUEST =
+  /^(?:请\s*)?(?:帮我\s*)?(?:给|为)(?<target>.+?)(?:生成|画|绘制|设计|规划)\s*(?:一?[个张份幅]\s*)?(?:架构|系统图|流程图|图)/u;
 const GRAPH_TITLE = /(?:架构图|系统图|画布|草稿|(?<!截)图|版本?|^v\d+)$/iu;
 const POLICY_EDIT =
   /^(?:请\s*)?(?:帮我\s*)?(?:先\s*)?(?:(?:给|为|在|对)\s*[^，。！？；,.!?;]+?)?(?:添加|增加|加入|加上|加(?!载|速|密|固|工|入|强|权)|接入|删除|去掉|替换|修改|调整|改动|编辑|改一下|改图|更新)/u;
@@ -59,9 +62,11 @@ const OPTIONS: CardOption[] = ["订单服务", "库存服务", "知识库问答"
 );
 
 const pickSubject = (input: string) => {
+  if (GENERIC_SUBJECT.test(input)) return undefined;
+  const named = NAMED_GRAPH_REQUEST.exec(input)?.groups?.target?.trim();
+  if (named) return named.slice(0, 22);
   const common = DOMAINS.find((domain) => input.includes(domain));
   if (common) return common;
-  if (GENERIC_SUBJECT.test(input)) return undefined;
   const label = input
     .replace(
       /^(?:请|帮我|请帮我)?\s*(?:给|为)?\s*(?:设计|生成|规划|画|绘制)?\s*/u,
@@ -215,9 +220,7 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
     const explain = Boolean(referencedGraph) || GRAPH_READ.test(command);
     const generate =
       !editRequested && !explain && (createRequested || resumeGeneration);
-    const subject = generate
-      ? answer.slice(0, 22) || pickSubject(input)
-      : undefined;
+    const subject = generate ? pickSubject(answer || input) : undefined;
     onStage("thinking");
     await wait(CHUNK_DELAY_MS, undefined, { signal });
 
@@ -324,6 +327,8 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
         graphForAnswer,
         referencedGraph ? "所选历史图" : "当前画布",
       );
+    } else if (!graphForAnswer?.nodes.length) {
+      parts = ["当前画布还是空的。你可以告诉我想设计哪个系统，例如「为订单服务生成架构图」。"];
     } else {
       parts = [
         "可以先明确请求入口、业务职责与数据归属，再检查组件之间的依赖。",
@@ -349,8 +354,8 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
       graph,
     };
   },
-  generateExtras: async ({ userInput, includeTitle }) => ({
+  generateExtras: async ({ userInput, includeTitle }, _signal, hasGraph) => ({
     title: includeTitle ? userInput.slice(0, 28) : null,
-    suggestedQuestions: ["关键链路有哪些失败场景？", "如何验证这套架构？"],
+    suggestedQuestions: hasGraph ? [...FIXTURE_GRAPH_QUESTIONS] : [],
   }),
 });

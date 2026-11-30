@@ -110,6 +110,69 @@ const readFrames = (text: string): { id: number; frame: MockSseFrame }[] =>
   });
 
 describe("local mock run lifecycle", () => {
+  it("guides the user to create a graph when there is no draft yet", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "你好" },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+
+    await vi.waitFor(async () => {
+      expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+        run: { status: "succeeded" },
+        assistantMessage: {
+          content: expect.stringContaining("为订单服务生成架构图"),
+          graphSnapshot: null,
+          metadata: { suggestedQuestions: [] },
+        },
+      });
+    });
+  });
+
+  it("uses the system name when a clarification is answered with a full graph request", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "生成架构图" },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(pending.run.status).toBe("waiting_input");
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问要绘制哪个系统");
+
+    const resumed = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "为校园二手交易平台生成架构图", interruptId },
+      randomUUID(),
+    );
+    expect(resumed.runId).toBe(run.runId);
+    const frames = readFrames(await (await runtime.stream(ACCOUNT, run.runId)).text());
+    const serviceNode = { id: "service", label: "校园二手交易平台" };
+    expect(frames.map(({ frame }) => frame)).toContainEqual(expect.objectContaining({
+      type: "graph",
+      graph: expect.objectContaining({ nodes: expect.arrayContaining([expect.objectContaining(serviceNode)]) }),
+    }));
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 1,
+      draftGraph: { nodes: expect.arrayContaining([expect.objectContaining(serviceNode)]) },
+    });
+    await vi.waitFor(async () => {
+      expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+        run: { status: "succeeded" },
+        assistantMessage: { metadata: { suggestedQuestions: ["关键链路有哪些失败场景？", "如何验证这套架构？"] } },
+      });
+    });
+  });
+
   it("uses one execution for an idempotent message and denies other accounts the run", async () => {
     const store = setup();
     const runtime = createMockRunRuntime(store, {
