@@ -105,6 +105,7 @@ export class WorkspaceCanvasService {
         name: input.name,
         graphData: input.graph,
         graphLayout: input.layout ?? null,
+        designNote: input.designNote ?? null,
       })),
     );
   });
@@ -129,7 +130,12 @@ export class WorkspaceCanvasService {
       if (!asset) throw apiError(404, ERROR_CODES.ASSET_NOT_FOUND, "资产不存在。");
       const meta = describeAsset(asset);
       if (!includeGraph) return meta;
-      return Asset.parse({ ...meta, graph: asset.graphData, layout: asset.graphLayout ?? undefined });
+      return Asset.parse({
+        ...meta,
+        graph: asset.graphData,
+        layout: asset.graphLayout ?? undefined,
+        designNote: asset.designNote ?? undefined,
+      });
     });
 
   forkConversation = (

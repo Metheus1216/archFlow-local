@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AssetMeta } from "./asset.schema.js";
+import { Asset, AssetMeta } from "./asset.schema.js";
 import { Graph, Id, TraceId } from "./common.schema.js";
 import { Conversation, DraftLayout, ForkResult, Message } from "./conversation.schema.js";
 import { FileMeta, FileUploadSize } from "./knowledge.schema.js";
@@ -91,6 +91,7 @@ export const MockAssetRecord = AssetBrief.extend({
   updatedAt: AssetMeta.shape.updatedAt.optional(),
   graphData: z.union([Graph, MockGraph]).nullable().default(null),
   layout: DraftLayout.optional(),
+  designNote: Asset.shape.designNote,
 });
 export type MockAssetRecord = z.infer<typeof MockAssetRecord>;
 

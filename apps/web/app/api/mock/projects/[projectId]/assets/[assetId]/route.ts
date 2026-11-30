@@ -25,7 +25,7 @@ export const GET = async (request: Request, { params }: RouteContext) =>
 
     const graph = readMockGraph(asset.graphData);
     if (!graph) return mockError(422, ERROR_CODES.GRAPH_INVALID, "这份资产没有可用的架构图");
-    return mockOk(Asset, { ...metadata, graph, layout: asset.layout });
+    return mockOk(Asset, { ...metadata, graph, layout: asset.layout, designNote: asset.designNote });
   });
 
 export const DELETE = async (request: Request, context: RouteContext) => {

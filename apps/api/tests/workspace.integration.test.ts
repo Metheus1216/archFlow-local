@@ -137,12 +137,21 @@ describe.runIf(Boolean(testUrl))("Workspace with PostgreSQL", () => {
     const { data: project } = await workspace.createProject(owner.id, { name: "资产" }, createOptions());
     const { data: conversation } = await workspace.createConversation(owner.id, project.id, {}, createOptions());
     const options = createOptions();
-    const snapshot = { name: "固定画布", graph, layout };
+    const snapshot = {
+      name: "固定画布",
+      graph,
+      layout,
+      designNote: { reason: "先采用单体降低部署成本。", source: "订单服务技术评审" },
+    };
     const saved = await canvas.saveAsset(owner.id, project.id, snapshot, options);
     await expect(canvas.saveAsset(owner.id, project.id, snapshot, { ...options, traceId: randomUUID() })).resolves.toEqual(saved);
+    await expect(canvas.saveAsset(owner.id, project.id, {
+      ...snapshot, designNote: { ...snapshot.designNote, source: "另一份评审记录" },
+    }, options)).rejects.toMatchObject({ status: 422, response: { code: "IDEMPOTENCY_KEY_REUSED" } });
     await canvas.saveDraft(owner.id, conversation.id, { graph: { nodes: [], edges: [] }, baseVersion: 0 });
 
     await expect(canvas.getAsset(owner.id, project.id, saved.data.id, true)).resolves.toMatchObject(snapshot);
+    await expect(canvas.getAsset(owner.id, project.id, saved.data.id, false)).resolves.toEqual(saved.data);
     await expect(workspace.listProjects(owner.id, { limit: 20 })).resolves.toMatchObject({
       items: [{ assets: [{ id: saved.data.id, name: "固定画布" }] }],
     });

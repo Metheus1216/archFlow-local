@@ -15,4 +15,7 @@ export class AssetEntity extends UuidEntity {
 
   @Column({ name: "graph_layout", type: "jsonb", nullable: true })
   graphLayout!: unknown[] | null;
+
+  @Column({ name: "design_note", type: "jsonb", nullable: true })
+  designNote!: Record<string, unknown> | null;
 }

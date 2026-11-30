@@ -16,17 +16,17 @@ export const captureAssetSave = ({
     graph,
     layout: layoutDraftGraph(graph, layout),
   });
-  const keysByName = new Map<string, string>();
+  const keysByDetails = new Map<string, string>();
 
   return {
     initialName: title.trim(),
-    prepare: (name: string): ProjectAssetSubmission | null => {
-      const input = AssetInput.safeParse({ ...snapshot, name });
+    prepare: (name: string, designNote?: AssetInput["designNote"]): ProjectAssetSubmission | null => {
+      const input = AssetInput.safeParse({ ...snapshot, name, designNote });
       if (!input.success) return null;
 
-      const idempotencyKey =
-        keysByName.get(input.data.name) ?? crypto.randomUUID();
-      keysByName.set(input.data.name, idempotencyKey);
+      const details = JSON.stringify([input.data.name, input.data.designNote]);
+      const idempotencyKey = keysByDetails.get(details) ?? crypto.randomUUID();
+      keysByDetails.set(details, idempotencyKey);
       return { ownerId, projectId, idempotencyKey, input: input.data };
     },
   };

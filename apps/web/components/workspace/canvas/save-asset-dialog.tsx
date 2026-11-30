@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useRef, useState, type FormEvent } from "react";
-import { AssetInput } from "@arch-flow/shared";
+import { AssetDesignNote, AssetInput } from "@arch-flow/shared";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -37,10 +37,22 @@ const SaveAssetForm = ({
   onSubmit,
 }: SaveAssetFormProps) => {
   const nameId = useId();
+  const reasonId = useId();
+  const sourceId = useId();
   const [name, setName] = useState(snapshot.initialName);
+  const [reason, setReason] = useState("");
+  const [source, setSource] = useState("");
   const [invalidSnapshot, setInvalidSnapshot] = useState(false);
   const nameSchema = AssetInput.shape.name;
+  const reasonSchema = AssetDesignNote.shape.reason;
+  const sourceSchema = AssetDesignNote.shape.source.unwrap();
+  const trimmedReason = reason.trim();
+  const trimmedSource = source.trim();
+  const hasDesignNote = Boolean(trimmedReason || trimmedSource);
   const validName = nameSchema.safeParse(name).success;
+  const validReason = !hasDesignNote || reasonSchema.safeParse(trimmedReason).success;
+  const validSource = !trimmedSource || sourceSchema.safeParse(trimmedSource).success;
+  const validDetails = validName && validReason && validSource;
   const problem = invalidSnapshot
     ? "这张架构图无法保存。请检查节点位置后重试。"
     : error instanceof ApiError
@@ -51,9 +63,12 @@ const SaveAssetForm = ({
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!validName || pending) return;
+    if (!validDetails || pending) return;
 
-    const submission = snapshot.prepare(name);
+    const designNote = hasDesignNote
+      ? { reason: trimmedReason, source: trimmedSource || undefined }
+      : undefined;
+    const submission = snapshot.prepare(name, designNote);
     if (!submission) {
       setInvalidSnapshot(true);
       return;
@@ -84,17 +99,66 @@ const SaveAssetForm = ({
             请输入有效的资产名称。
           </p>
         )}
-        {problem && (
-          <p role="alert" className="text-xs text-destructive">
-            {problem}
+      </div>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor={reasonId} className="text-xs font-medium">
+          设计理由 <span className="text-muted-foreground">（选填）</span>
+        </label>
+        <textarea
+          id={reasonId}
+          rows={3}
+          value={reason}
+          placeholder="先采用单体，降低部署和维护成本"
+          maxLength={reasonSchema.maxLength ?? undefined}
+          disabled={pending}
+          aria-required={Boolean(trimmedSource)}
+          aria-invalid={!validReason}
+          aria-describedby={validReason ? undefined : `${reasonId}-error`}
+          className="min-h-20 w-full resize-y rounded-md border border-input bg-card px-3 py-2 text-sm text-foreground outline-none transition-colors placeholder:text-muted-foreground/70 focus:border-foreground focus:ring-1 focus:ring-foreground/15 disabled:cursor-not-allowed disabled:opacity-50"
+          onChange={(event) => {
+            setReason(event.target.value);
+            if (error) onClearError();
+          }}
+        />
+        {!validReason && (
+          <p id={`${reasonId}-error`} className="text-xs text-destructive">
+            {trimmedReason ? "请输入有效的设计理由。" : "填写出处时，请同时补上设计理由。"}
           </p>
         )}
       </div>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor={sourceId} className="text-xs font-medium">
+          出处 <span className="text-muted-foreground">（选填）</span>
+        </label>
+        <Input
+          id={sourceId}
+          value={source}
+          placeholder="评审记录、文档名称或网址"
+          maxLength={sourceSchema.maxLength ?? undefined}
+          disabled={pending}
+          aria-invalid={!validSource}
+          aria-describedby={validSource ? undefined : `${sourceId}-error`}
+          onChange={(event) => {
+            setSource(event.target.value);
+            if (error) onClearError();
+          }}
+        />
+        {!validSource && (
+          <p id={`${sourceId}-error`} className="text-xs text-destructive">
+            请输入有效的出处。
+          </p>
+        )}
+      </div>
+      {problem && (
+        <p role="alert" className="text-xs text-destructive">
+          {problem}
+        </p>
+      )}
       <DialogFooter>
         <Button variant="outline" size="sm" disabled={pending} onClick={onClose}>
           取消
         </Button>
-        <Button type="submit" size="sm" disabled={!validName || pending}>
+        <Button type="submit" size="sm" disabled={!validDetails || pending}>
           {pending ? "正在保存…" : "保存资产"}
         </Button>
       </DialogFooter>
@@ -136,7 +200,7 @@ export const SaveAssetDialog = ({
   return (
     <Dialog open={snapshot !== null} onOpenChange={(open) => !open && close()}>
       <DialogContent
-        className="sm:max-w-sm"
+        className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-sm"
         showCloseButton={!saveAsset.isPending}
         onCloseAutoFocus={onCloseAutoFocus}
       >

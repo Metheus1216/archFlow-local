@@ -24,6 +24,7 @@ import {
 
 const ORIGIN = "http://localhost:3000";
 const MOCK_DIRECTORY_PREFIX = "archflow-mock-assets-";
+const DESIGN_NOTE = { reason: "缓存订单查询以减少重复读库。", source: "订单服务技术评审" };
 const SNAPSHOT: AssetInput & { layout: DraftLayout } = {
   name: "保存时的架构",
   graph: {
@@ -104,7 +105,10 @@ describe("local project asset endpoints", () => {
     const { userId, conversationId, project, save, read } = await setupProject();
     const { graph, layout } = SNAPSHOT;
     await saveConversationDraft(userId, conversationId, { graph, layout, baseVersion: 0 });
-    const { asset } = await readCreatedAsset(await save(SNAPSHOT));
+    const { asset } = await readCreatedAsset(await save({
+      ...SNAPSHOT,
+      designNote: { reason: ` ${DESIGN_NOTE.reason} `, source: ` ${DESIGN_NOTE.source} ` },
+    }));
 
     const [projectInTree] = await listProjectNodes(userId);
     expect(projectInTree.assets[0]).toEqual({ id: asset.id, name: SNAPSHOT.name, createdAt: asset.createdAt });
@@ -118,7 +122,7 @@ describe("local project asset endpoints", () => {
     const response = await read(asset.id);
     expect(response.status).toBe(200);
     expect(ApiResponseSchema(Asset).parse(await response.json()).data).toEqual({
-      ...asset, graph, layout,
+      ...asset, graph, layout, designNote: DESIGN_NOTE,
     });
     const metadata = await read(asset.id, false);
     expect(metadata.status).toBe(200);
@@ -132,15 +136,30 @@ describe("local project asset endpoints", () => {
   it("replays a retried save and rejects a different snapshot under the same key", async () => {
     const { userId, save } = await setupProject();
     const key = randomUUID();
-    const results = await Promise.all([save(SNAPSHOT, key), save(SNAPSHOT, key)]);
+    const submission = { ...SNAPSHOT, designNote: DESIGN_NOTE };
+    const results = await Promise.all([save(submission, key), save(submission, key)]);
     const [first, replay] = await Promise.all(results.map(readCreatedAsset));
     expect(replay).toEqual(first);
 
-    const mismatch = await save({ ...SNAPSHOT, name: "另一个名称" }, key);
+    const mismatch = await save({
+      ...submission, designNote: { ...DESIGN_NOTE, source: "另一份评审记录" },
+    }, key);
     expect(mismatch.status).toBe(422);
     expect(await mismatch.json()).toMatchObject({ code: ERROR_CODES.IDEMPOTENCY_KEY_REUSED });
     const [project] = await listProjectNodes(userId);
     expect(project.assets.filter(({ name }) => name === SNAPSHOT.name)).toHaveLength(1);
+  });
+
+  it.each([
+    { source: "缺少理由的记录" },
+    { reason: " \n ", source: "空白理由" },
+    { reason: "含有\u0000的理由" },
+    { reason: "含有\uD800的理由" },
+  ])("rejects an invalid design note on save: %j", async (designNote) => {
+    const { save } = await setupProject();
+    const response = await save({ ...SNAPSHOT, designNote });
+    expect(response.status).toBe(422);
+    expect(await response.json()).toMatchObject({ code: ERROR_CODES.VALIDATION_FAILED });
   });
 
   it("restricts saving and opening assets to the project owner", async () => {
@@ -165,6 +184,7 @@ describe("local project asset endpoints", () => {
     const previous = await read(project.assets[0].id);
     expect(previous.status).toBe(200);
     const { data } = ApiResponseSchema(Asset).parse(await previous.json());
+    expect(data).not.toHaveProperty("designNote");
     expect(data?.graph.nodes[0]).toMatchObject({ id: "node-client", type: "client" });
     expect(data?.graph.edges[0]).toMatchObject({ source: "node-client", target: "node-gateway" });
   });

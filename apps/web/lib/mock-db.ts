@@ -305,6 +305,7 @@ export const createAsset = (
       updatedAt: timestamp,
       graphData: input.graph,
       layout: input.layout,
+      designNote: input.designNote,
     };
     const asset = toAssetMeta(record);
     const traceId = randomUUID();

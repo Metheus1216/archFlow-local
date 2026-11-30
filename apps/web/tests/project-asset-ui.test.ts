@@ -56,14 +56,19 @@ describe("canvas asset save", () => {
       graph: createGraph(),
     };
     const snapshot = captureAssetSave(details);
-    const first = snapshot.prepare("版本一");
-    const changed = snapshot.prepare("版本二");
-    const retry = snapshot.prepare(" 版本一 ");
+    const designNote = { reason: "先用单体降低部署成本。", source: "技术评审记录" };
+    const first = snapshot.prepare("版本一", designNote);
+    const changed = snapshot.prepare("版本二", designNote);
+    const retry = snapshot.prepare(" 版本一 ", { reason: ` ${designNote.reason} `, source: ` ${designNote.source} ` });
 
     expect(first?.idempotencyKey).toBeTruthy();
+    expect(first?.input.designNote).toEqual(designNote);
     expect(retry).toEqual(first);
     expect(changed?.idempotencyKey).not.toBe(first?.idempotencyKey);
-    expect(captureAssetSave(details).prepare("版本一")?.idempotencyKey).not.toBe(
+    expect(snapshot.prepare("版本一", { ...designNote, reason: "调整部署方案。" })?.idempotencyKey).not.toBe(first?.idempotencyKey);
+    expect(snapshot.prepare("版本一", { ...designNote, source: "另一份会议纪要" })?.idempotencyKey).not.toBe(first?.idempotencyKey);
+    expect(snapshot.prepare("版本一")?.idempotencyKey).not.toBe(first?.idempotencyKey);
+    expect(captureAssetSave(details).prepare("版本一", designNote)?.idempotencyKey).not.toBe(
       first?.idempotencyKey,
     );
     expect(snapshot.prepare(" ")).toBeNull();

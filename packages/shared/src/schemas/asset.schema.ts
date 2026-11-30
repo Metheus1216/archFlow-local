@@ -17,10 +17,22 @@ export const AssetMeta = z.object({
 });
 export type AssetMeta = z.infer<typeof AssetMeta>;
 
+const DesignNoteText = z.string().trim().min(1).refine(
+  (text) => !text.includes("\u0000") && !/\p{Surrogate}/u.test(text),
+  "请输入有效的文字",
+);
+
+export const AssetDesignNote = z.object({
+  reason: DesignNoteText.max(1000),
+  source: DesignNoteText.max(500).optional(),
+});
+export type AssetDesignNote = z.infer<typeof AssetDesignNote>;
+
 /** 资产详情：元信息 + 图数据（原 AssetSchema 的 graphData）。 */
 export const Asset = AssetMeta.extend({
   graph: Graph,
   layout: DraftLayout.optional(),
+  designNote: AssetDesignNote.optional(),
 });
 export type Asset = z.infer<typeof Asset>;
 
@@ -29,6 +41,7 @@ export type Asset = z.infer<typeof Asset>;
 /** 新建 / 保存资产（§8.1）：图与坐标使用画布校验。 */
 export const AssetInput = GraphWithLayoutInput.safeExtend({
   name: z.string().trim().min(1).max(50),
+  designNote: Asset.shape.designNote,
 });
 export type AssetInput = z.infer<typeof AssetInput>;
 
