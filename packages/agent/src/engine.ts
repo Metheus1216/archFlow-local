@@ -16,6 +16,7 @@ import {
   type Graph,
 } from "@arch-flow/shared";
 import { z } from "zod";
+import { omitCanvasSaveStatus } from "./canvas-reply.js";
 import {
   GRAPH_REFERENCE_QUESTION,
   GRAPH_REFERENCE_READ_ONLY_MESSAGE,
@@ -497,8 +498,11 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
             "AGENT_INVALID_RESULT",
             "模型返回的任务结果无法读取。",
           );
+        const description = writesGraph
+          ? omitCanvasSaveStatus(output.data.text) || "架构方案已整理。"
+          : output.data.text;
         return {
-          text: output.data.text,
+          text: description,
           nextGraph: taskGraph(task.intent, output.data, workingGraph),
         };
       };

@@ -14,6 +14,7 @@ import type { AgentTurnResult, Graph } from "@arch-flow/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentRunService } from "../src/modules/run/agent-run.service.js";
 import { createKnowledgeSearch } from "../src/modules/run/knowledge-search.js";
+import { RunEvents } from "../src/modules/run/run-events.js";
 
 const testUrl = process.env.ARCHFLOW_TEST_DATABASE_URL;
 
@@ -182,6 +183,46 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     ).toEqual({ projectGoal: "库存系统" });
   });
 
+  it("confirms the saved draft in the final reply and replays it after buffer loss", async () => {
+    const { owner, conversation } = await createConversation();
+    const proposal = "客户端请求进入应用服务。\n\n画布尚未保存。";
+    const committed = "客户端请求进入应用服务。\n\n已保存到画布（草稿第 1 版）。";
+    const result: AgentTurnResult = {
+      status: "succeeded",
+      graph,
+      constraints: {},
+      citations: [],
+      text: proposal,
+    };
+    const { service, execute } = createService(result);
+    execute.mockImplementation(async (_turn, options) => {
+      await options?.onTextDelta?.(proposal);
+      return result;
+    });
+    const run = await service.accept(owner.uuid, conversation.uuid, { content: "画图" }, randomUUID());
+    await service.execute(owner.uuid, run.id);
+    const snapshot = await service.snapshot(owner.uuid, run.id);
+    expect(snapshot.message).toMatchObject({ content: committed, graphSnapshot: graph });
+    expect(await dataSource.getRepository(ConversationEntity).findOneByOrFail({ id: conversation.id })).toMatchObject({
+      draftVersion: 1,
+      currentDraftGraph: graph,
+    });
+
+    const replayFrames = (events: RunEvents) => {
+      const subscription = events.subscribe(snapshot, randomUUID(), undefined, () => undefined);
+      subscription.unsubscribe();
+      return subscription.backlog.map(({ frame }) => frame);
+    };
+    const liveText = replayFrames(service.events).filter((frame) =>
+      typeof frame !== "string" && frame.type === "text-delta",
+    );
+    expect(liveText).toMatchObject([{ content: proposal }, { content: committed, replace: true }]);
+    expect(replayFrames(new RunEvents())).toEqual(expect.arrayContaining([
+      { type: "text-delta", messageId: run.assistantMessageId, content: committed, replace: true },
+      { type: "graph", graph, replace: true },
+    ]));
+  });
+
   it("keeps a newer draft when the current run finishes against a stale version", async () => {
     const { owner, conversation } = await createConversation();
     const { service, execute } = createService({
@@ -195,7 +236,9 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       nodes: [{ id: "edited", type: "service", label: "较新的画布" }],
       edges: [],
     };
-    execute.mockImplementation(async () => {
+    const proposal = "这轮生成了应用服务节点，已保存到当前画布。";
+    execute.mockImplementation(async (_turn, options) => {
+      await options?.onTextDelta?.(proposal);
       await dataSource
         .getRepository(ConversationEntity)
         .update(conversation.id, { draftVersion: 1, currentDraftGraph: newer });
@@ -204,7 +247,7 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
         graph,
         constraints: {},
         citations: [],
-        text: "生成完成",
+        text: proposal,
       };
     });
     const run = await service.accept(
@@ -214,9 +257,12 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       randomUUID(),
     );
     await service.execute(owner.uuid, run.id);
-    expect((await service.snapshot(owner.uuid, run.id)).run).toMatchObject({
-      status: "failed",
-      error: { code: "DRAFT_VERSION_CONFLICT" },
+    expect(await service.snapshot(owner.uuid, run.id)).toMatchObject({
+      run: {
+        status: "failed",
+        error: { code: "DRAFT_VERSION_CONFLICT", message: expect.stringContaining("本次改动未保存") },
+      },
+      message: { content: "这轮生成了应用服务节点。", graphSnapshot: null },
     });
     expect(
       await dataSource

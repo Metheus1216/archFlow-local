@@ -15,7 +15,13 @@ import {
   ProjectEntity,
   RunEntity,
 } from "@arch-flow/db";
-import { AgentExecutionError, GRAPH_REFERENCE_QUESTION, type createAgentEngine } from "@arch-flow/agent";
+import {
+  AgentExecutionError,
+  GRAPH_REFERENCE_QUESTION,
+  formatSavedCanvasReply,
+  omitCanvasSaveStatus,
+  type createAgentEngine,
+} from "@arch-flow/agent";
 import {
   ActiveRun,
   AGENT_HISTORY_LIMIT,
@@ -444,7 +450,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       if (completion && result.status === "succeeded") {
         const finishExtras = async () => {
           try {
-            await this.persistExtras(engine, claim, result.text, completion);
+            await this.persistExtras(engine, claim, completion);
           } catch {
             this.logger.warn(`生成会话辅助内容失败 runId=${scope.runId}`);
           }
@@ -646,6 +652,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         result.status === "succeeded" && result.graph
           ? GraphInput.parse(result.graph)
           : null;
+      const savedDraftVersion = claim.turn.draftVersion + 1;
       if (graph) {
         const nodeIds = new Set(graph.nodes.map(({ id }) => id));
         const layout = DraftLayout.nullable().safeParse(conversation.currentDraftLayout);
@@ -655,14 +662,17 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
           {
             currentDraftGraph: graph,
             currentDraftLayout: layout.data?.filter(({ nodeId }) => nodeIds.has(nodeId)) ?? null,
-            draftVersion: claim.turn.draftVersion + 1,
+            draftVersion: savedDraftVersion,
             updatedAt: now,
           },
         );
         if (saved.affected !== 1) {
+          await manager.update(MessageEntity, run.assistantMessageId, {
+            content: omitCanvasSaveStatus(result.text),
+          });
           await this.finish(manager, run, "failed", {
             code: ERROR_CODES.DRAFT_VERSION_CONFLICT,
-            message: "画布已有更新，请基于当前画布重试",
+            message: "画布已有更新，本次改动未保存。请基于当前画布重试。",
           });
           return null;
         }
@@ -720,8 +730,9 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         return null;
       }
 
+      const content = graph ? formatSavedCanvasReply(result.text, savedDraftVersion) : result.text;
       await manager.update(MessageEntity, assistant.id, {
-        content: result.text,
+        content,
         graphSnapshot: graph,
         ...(graph ? { draftGraphContext: null } : {}),
         metadata: { ...messageMetadata, citations: result.citations },
@@ -731,6 +742,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         assistantId: assistant.id,
         conversationId: conversation.id,
         title: conversation.title,
+        content,
         updatedAt: now,
       };
     });
@@ -894,17 +906,17 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
   private persistExtras = async (
     engine: RunEngine,
     claim: ClaimedRun,
-    assistantText: string,
     completion: {
       assistantId: string;
       conversationId: string;
       title: string;
+      content: string;
       updatedAt: Date;
     },
   ) => {
     const includeTitle = completion.title === DEFAULT_TITLE;
     const extras = await engine.generateExtras(
-      { userInput: claim.turn.input, assistantText, includeTitle },
+      { userInput: claim.turn.input, assistantText: completion.content, includeTitle },
       AbortSignal.timeout(EXTRAS_TIMEOUT_MS),
     );
     await this.database.dataSource.transaction(async (manager) => {

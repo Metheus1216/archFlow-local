@@ -1,4 +1,5 @@
 export { createAgentEngine } from "./engine.js";
+export { formatSavedCanvasReply, omitCanvasSaveStatus } from "./canvas-reply.js";
 export {
   GRAPH_REFERENCE_QUESTION,
   GRAPH_REFERENCE_READ_ONLY_MESSAGE,

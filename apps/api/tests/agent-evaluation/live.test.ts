@@ -215,6 +215,7 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
         check(snapshot.message.graphSnapshot !== null && isDeepStrictEqual(snapshot.message.graphSnapshot, afterGraph), "助手图快照与草稿不一致");
         check(graphFrames.length === 1 && isDeepStrictEqual(graphFrames[0], afterGraph), "应只推送一次与草稿一致的图");
         check(!DENIES_SAVE.test(text), "回复否认已经发生的画布保存");
+        check(text.endsWith(`已保存到画布（草稿第 ${saved.draftVersion} 版）。`), "回复缺少已提交的草稿版本确认");
         if (expected.write.kind === "rename") check(text.includes(expected.write.label), "回复未提到实际改名结果");
       } else {
         check(sameGraph(afterGraph, manualGraph ?? startGraph), "只读、追问或失败时更改了草稿");

@@ -245,11 +245,11 @@ describe("OpenAI narrative streaming", () => {
     });
   });
 
-  it("publishes validated graph narration from one structured request", async () => {
+  it("publishes graph narration without a save claim from one structured request", async () => {
     const provider = providerStream();
     provider.close();
     const { engine, fetch } = setup(provider.response, {
-      text: "方案使用应用 API 提供服务。",
+      text: "方案使用应用 API 提供服务（尚未写入画布）。",
       graph: turn.draftGraph,
     });
     const received: string[] = [];

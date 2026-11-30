@@ -110,6 +110,22 @@ const readFrames = (text: string): { id: number; frame: MockSseFrame }[] =>
   });
 
 describe("local mock run lifecycle", () => {
+  it("replays the confirmed draft in its final reply", async () => {
+    const store = setup();
+    const result = success("客户端调用订单服务（尚未保存到画布）。", "订单服务");
+    const runtime = createMockRunRuntime(store, { execute: async () => result });
+    const run = await runtime.accept(ACCOUNT, CONVERSATION, { content: "画图" }, randomUUID());
+    const frames = readFrames(await (await runtime.stream(ACCOUNT, run.runId)).text());
+    const committed = "客户端调用订单服务。\n\n已保存到画布（草稿第 1 版）。";
+    expect(frames.map(({ frame }) => frame)).toEqual(expect.arrayContaining([
+      { type: "text-delta", messageId: run.assistantMessageId, content: committed, replace: true },
+      { type: "graph", graph: result.status === "succeeded" ? result.graph : null, replace: true },
+    ]));
+    const restarted = createMockRunRuntime(store, { execute: async () => result });
+    expect((await restarted.snapshot(ACCOUNT, run.runId)).assistantMessage.content).toBe(committed);
+    expect((await store.read(ACCOUNT)).conversations[0]?.draftVersion).toBe(1);
+  });
+
   it("guides the user to create a graph when there is no draft yet", async () => {
     const store = setup();
     const runtime = createMockRunRuntime(store, createFixtureAgent());
@@ -691,7 +707,7 @@ describe("local mock run lifecycle", () => {
       if (frame.type !== "text-delta") return text;
       return frame.replace ? frame.content : text + frame.content;
     }, "");
-    expect(textInBrowser).toBe("已为订单查询添加缓存。\n\n订单服务先查缓存。");
+    expect(textInBrowser).toBe("已为订单查询添加缓存。\n\n订单服务先查缓存。\n\n已保存到画布（草稿第 2 版）。");
     expect(frames.filter(({ frame }) => frame.type === "graph")).toHaveLength(
       1,
     );
@@ -914,10 +930,11 @@ describe("local mock run lifecycle", () => {
       id: expect.any(Number),
       frame: expect.objectContaining({ type: "run-start", resume: true }),
     });
+    const committedReply = "架构属于订单服务。\n\n已保存到画布（草稿第 1 版）。";
     expect(await runtime.snapshot(ACCOUNT, pending.runId)).toMatchObject({
       run: { status: "succeeded" },
       assistantMessage: {
-        content: "架构属于订单服务。",
+        content: committedReply,
         graphSnapshot: { nodes: [{ label: "订单服务" }] },
         metadata: {
           card: {
@@ -930,7 +947,7 @@ describe("local mock run lifecycle", () => {
     expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
       lastMessage: {
         id: pending.assistantMessageId,
-        contentPreview: "架构属于订单服务。",
+        contentPreview: committedReply,
       },
       messages: [
         { role: "user", content: "画图" },
@@ -938,7 +955,7 @@ describe("local mock run lifecycle", () => {
         {
           role: "assistant",
           id: pending.assistantMessageId,
-          content: "架构属于订单服务。",
+          content: committedReply,
         },
       ],
     });

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { formatSavedCanvasReply, omitCanvasSaveStatus } from "@arch-flow/agent";
 import {
   AGENT_HISTORY_LIMIT,
   AgentTurnResult,
@@ -531,12 +532,17 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
       if (writeError !== undefined) throw writeError;
       signal.throwIfAborted();
 
-      const completed = await changeRun(
+      const completedText = await changeRun(
         userId,
         readyRunId,
         (conversation, run, emit) => {
-          if (!ownsExecution(run)) return false;
+          if (!ownsExecution(run)) return null;
           const assistant = getRunMessage(conversation, run.assistantMessageId);
+          const replaceText = (content: string) => {
+            if (assistant.content === content) return;
+            assistant.content = content;
+            emit({ type: "text-delta", messageId: assistant.id, content, replace: true });
+          };
           if (result.status === "succeeded" && result.graph) {
             let graphError: RunError | undefined;
             if (run.graphReferenceMessageId) {
@@ -547,24 +553,20 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
             } else if (conversation.draftVersion !== claim.turn.draftVersion) {
               graphError = {
                 code: ERROR_CODES.DRAFT_VERSION_CONFLICT,
-                message: "画布已有更新，请基于当前画布重试。",
+                message: "画布已有更新，本次改动未保存。请基于当前画布重试。",
               };
             }
             if (graphError) {
+              replaceText(omitCanvasSaveStatus(result.text));
               finishRun(run, assistant, emit, "failed", graphError);
               updateConversationMessages(conversation, assistant);
-              return false;
+              return null;
             }
           }
-          if (assistant.content !== result.text) {
-            assistant.content = result.text;
-            emit({
-              type: "text-delta",
-              messageId: assistant.id,
-              content: result.text,
-              replace: true,
-            });
-          }
+          const content = result.status === "succeeded" && result.graph
+            ? formatSavedCanvasReply(result.text, conversation.draftVersion + 1)
+            : result.text;
+          replaceText(content);
           conversation.agentConstraints = result.constraints;
           updateConversationMessages(conversation, assistant);
           if (result.status === "waiting_input") {
@@ -576,7 +578,7 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
             );
             emit({ type: "constraint-card", messageId: assistant.id, card });
             emit({ type: "interrupt", ...interrupt });
-            return false;
+            return null;
           }
           assistant.metadata = {
             ...assistant.metadata,
@@ -599,15 +601,15 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
             emit({ type: "graph", graph: result.graph, replace: true });
           }
           finishRun(run, assistant, emit, "succeeded");
-          return true;
+          return content;
         },
       );
-      if (completed && result.status === "succeeded") {
+      if (completedText !== null && result.status === "succeeded") {
         void saveExtras(
           userId,
           readyRunId,
           claim.turn,
-          result,
+          { ...result, text: completedText },
           claim.title,
         );
       }
