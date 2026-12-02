@@ -12,11 +12,11 @@ import {
   UserEntity,
   createDataSource,
 } from "@arch-flow/db";
-import { GraphInput, SSE_DONE, type AgentIntent, type Graph, type SendMessageInput } from "@arch-flow/shared";
+import { AgentPlan, AgentTaskResult, GraphInput, SSE_DONE, type AgentIntent, type Graph, type SendMessageInput } from "@arch-flow/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentRunService } from "../../src/modules/run/agent-run.service.js";
 import { WorkspaceCanvasService } from "../../src/modules/workspace/workspace-canvas.service.js";
-import { CASES, HISTORICAL_GRAPH, type ExpectedPhase, type RouteEvent } from "./cases.js";
+import { CASES, HISTORICAL_GRAPH, RENAME_DRAFT_GRAPH, type ExpectedPhase, type RouteEvent } from "./cases.js";
 
 const LIVE_ENABLED = process.env.ARCHFLOW_AGENT_EVAL === "1";
 const REPORT_FILE = process.env.ARCHFLOW_AGENT_EVAL_REPORT;
@@ -48,6 +48,7 @@ const renameNode = (graph: Graph, id: string, label: string): Graph => ({
 });
 
 const sortedGraph = (graph: Graph | null) => graph && ({
+  ...graph,
   nodes: [...graph.nodes].sort((first, second) => first.id.localeCompare(second.id)),
   edges: [...graph.edges].sort((first, second) => first.id.localeCompare(second.id)),
 });
@@ -65,6 +66,7 @@ const matchesWrite = (graph: Graph, before: Graph | null, write: NonNullable<Exp
   if (write.kind === "cache") {
     if (!before || !cache || before.nodes.some((node) => node.id === cache.id)) return false;
     const preserved = {
+      ...graph,
       nodes: graph.nodes.filter((node) => node.id !== cache.id),
       edges: graph.edges.filter((edge) => edge.target !== cache.id && edge.source !== cache.id),
     };
@@ -81,6 +83,13 @@ const matchesWrite = (graph: Graph, before: Graph | null, write: NonNullable<Exp
       (index === 0 || hasEdge(graph, requestedPath[index - 1], nodeId))) &&
     (!write.cacheFrom || (cache !== undefined && hasEdge(graph, nodeIdsByLabel.get(write.cacheFrom), cache.id)));
 };
+
+it("rejects a graph version change when grading a rename", () => {
+  const write = { kind: "rename", id: "orders-db", label: "主订单库" } as const;
+  const renamed = renameNode(RENAME_DRAFT_GRAPH, write.id, write.label);
+  expect(matchesWrite(renamed, RENAME_DRAFT_GRAPH, write)).toBe(true);
+  expect(matchesWrite({ ...renamed, version: 2 }, RENAME_DRAFT_GRAPH, write)).toBe(false);
+});
 
 describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", () => {
   let dataSource: ReturnType<typeof createDataSource>;
@@ -142,27 +151,55 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
     const manualGraph = sample.competingSave && startGraph ? renameNode(startGraph, "inventory-db", "实时库存库") : null;
     const canvas = new WorkspaceCanvasService({ dataSource });
     const routes: RouteEvent[] = [];
-    const completed: { intent: AgentIntent; graph: Graph | null; text: string | undefined }[] = [];
+    const plans: {
+      repairReason?: Parameters<AgentModel["plan"]>[0]["repairReason"];
+      steps: AgentIntent[] | null;
+    }[] = [];
+    const executedSteps: AgentIntent[] = [];
+    const modelExplanations: { graph: Graph | null; text: string }[] = [];
     const attempts: AgentIntent[] = [];
+    let conversationCalls = 0;
+    const invalidResults: { intent: AgentIntent; issues: string[] }[] = [];
     const engine = createAgentEngine({
       onRoute: (event) => routes.push(event),
       model: {
         ...model,
+        executeConversation: async (...args) => {
+          conversationCalls += 1;
+          return model.executeConversation(...args);
+        },
+        plan: async (...args) => {
+          const [{ repairReason }] = args;
+          const attempt: (typeof plans)[number] = { repairReason, steps: null };
+          plans.push(attempt);
+          const output = await model.plan(...args);
+          const parsed = AgentPlan.safeParse(output);
+          attempt.steps = parsed.data?.tasks.map(({ intent }) => intent) ?? null;
+          return output;
+        },
         executeTask: async (...args) => {
           const [{ turn, task }] = args;
           attempts.push(task.intent);
           const output = await model.executeTask(...args);
-          const text = typeof output === "object" && output !== null && "text" in output && typeof output.text === "string"
-            ? output.text
-            : undefined;
-          completed.push({ intent: task.intent, graph: turn.referencedGraph?.graph ?? turn.draftGraph, text });
+          const parsed = AgentTaskResult.safeParse(output);
+          if (!parsed.success) {
+            invalidResults.push({
+              intent: task.intent,
+              issues: parsed.error.issues.map(({ path, code }) => `${path.map(String).join(".") || "result"}: ${code}`),
+            });
+          } else if (task.intent === "explain_graph") {
+            modelExplanations.push({ graph: turn.referencedGraph?.graph ?? turn.draftGraph, text: parsed.data.text });
+          }
           return output;
         },
       },
     });
     const service = new AgentRunService({ dataSource }, {
       execute: async (turn, options) => {
-        const result = await engine.execute(turn, options);
+        const result = await engine.execute(turn, {
+          ...options,
+          onTaskExecuted: ({ intent }) => { executedSteps.push(intent); },
+        });
         if (manualGraph && result.status === "succeeded" && result.graph) {
           await canvas.saveDraft(owner.id, conversation.uuid, { baseVersion: turn.draftVersion, graph: manualGraph });
         }
@@ -173,8 +210,12 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
 
     const assess = async (runId: string, expected: ExpectedPhase, phase: "first" | "resume") => {
       routes.length = 0;
-      completed.length = 0;
+      plans.length = 0;
+      executedSteps.length = 0;
+      modelExplanations.length = 0;
       attempts.length = 0;
+      conversationCalls = 0;
+      invalidResults.length = 0;
       const startedAt = performance.now();
       await service.execute(owner.uuid, runId);
       const elapsedMs = Math.round(performance.now() - startedAt);
@@ -189,7 +230,11 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
       const finalText = frames.findLast((frame) => frame !== SSE_DONE && frame.type === "text-delta" && frame.replace);
       const text = snapshot.message.content;
       const status = expected.status ?? "succeeded";
-      const expectedSteps = expected.steps ?? (status === "succeeded" ? expected.intents ?? [] : []);
+      const expectedSteps = expected.steps ?? (
+        status === "succeeded" && expected.destination !== "conversation"
+          ? expected.intents ?? []
+          : []
+      );
       const problems: string[] = [];
       const check = (condition: unknown, problem: string) => { if (!condition) problems.push(problem); };
 
@@ -200,10 +245,24 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
       check(finalText !== undefined && finalText !== SSE_DONE && finalText.type === "text-delta" && finalText.content === text, "流式结尾与保存正文不一致");
       check((frames.at(-1) === SSE_DONE) === (status !== "waiting_input"), "流式终止状态不一致");
       check(Boolean(snapshot.interrupt) === (status === "waiting_input"), "缺少追问卡片或任务结束后仍有中断");
-      check(isDeepStrictEqual(completed.map(({ intent }) => intent), expectedSteps), `模型执行顺序应为 ${expectedSteps.join(" → ") || "空"}`);
+      check(isDeepStrictEqual(executedSteps, expectedSteps), `任务执行顺序应为 ${expectedSteps.join(" → ") || "空"}`);
+      if (expected.modelAttempts) {
+        check(isDeepStrictEqual(attempts, expected.modelAttempts), `模型执行步骤应为 ${expected.modelAttempts.join(" → ") || "空"}`);
+      }
 
       const route = routes.at(-1);
       if (expected.source) check(route?.source === expected.source, `意图判断来源应为 ${expected.source}`);
+      if (expected.destination)
+        check(route?.destination === expected.destination, `执行归属应为 ${expected.destination}`);
+      if (expected.conversationCalls !== undefined)
+        check(conversationCalls === expected.conversationCalls, `通用对话模型调用应为 ${expected.conversationCalls} 次`);
+      if (expected.destination === "conversation") {
+        check(plans.length === 0 && attempts.length === 0, "通用对话进入了项目规划或执行");
+        const state = await dataSource.getRepository(AgentStateEntity).findOneBy({ conversationId: conversation.id });
+        check(sample.constraints
+          ? state?.version === 1 && isDeepStrictEqual(state.constraintsData, sample.constraints)
+          : state === null, "通用对话写入了项目约束");
+      }
       if (expected.intents) {
         check(isDeepStrictEqual(route?.intents.toSorted(), expected.intents.toSorted()), "识别的意图不符合预期");
         const strategy = status === "waiting_input" ? "clarify" : expected.intents.length > 1 ? "planned" : "direct";
@@ -223,16 +282,23 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
         check(!CLAIMS_SAVE.test(text), "回复声称保存了画布，但本轮没有写入");
       }
 
-      const explanation = completed.find(({ intent }) => intent === "explain_graph");
       if (expectedSteps.includes("explain_graph")) {
-        const explainsCandidate = expectedSteps.indexOf("explain_graph") > 0;
+        const firstWriteAt = expectedSteps.findIndex((intent) => intent === "edit_graph" || intent === "generate_graph");
         const selected = sample.useHistoricalGraph || (phase === "resume" && sample.answer?.selectHistory);
-        const target = selected ? HISTORICAL_GRAPH : explainsCandidate ? afterGraph : startGraph;
-        check(explanation && sameGraph(explanation.graph, target), "解释步骤读取的图版本不对");
+        const targets = expectedSteps.flatMap((intent, index) => intent === "explain_graph"
+          ? [selected ? HISTORICAL_GRAPH : firstWriteAt !== -1 && index > firstWriteAt ? afterGraph : startGraph]
+          : []);
+        check(modelExplanations.length === targets.length && modelExplanations.every(({ graph }, index) =>
+          sameGraph(graph, targets[index] ?? null)), "至少一个解释步骤读取的图版本不对");
       }
+      const firstExplanation = modelExplanations[0];
       for (const mention of expected.mentions ?? []) {
-        const checkedText = explanation ? explanation.text ?? "" : text;
-        check(checkedText.includes(mention), `回复缺少事实「${mention}」`);
+        check((firstExplanation?.text ?? text).includes(mention), `回复缺少事实「${mention}」`);
+      }
+      for (const [index, { mentions, excludes }] of (expected.explanationChecks ?? []).entries()) {
+        const explanationText = modelExplanations[index]?.text ?? "";
+        for (const mention of mentions) check(explanationText.includes(mention), `第 ${index + 1} 段解释缺少「${mention}」`);
+        for (const excluded of excludes ?? []) check(!explanationText.includes(excluded), `第 ${index + 1} 段解释混入了「${excluded}」`);
       }
       for (const excluded of expected.excludes ?? []) check(!text.includes(excluded), `回复混入了「${excluded}」`);
 
@@ -243,7 +309,8 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
 
       const evidence = JSON.stringify({
         id: sample.id, phase, model: modelName, runId, traceId: snapshot.traceId,
-        status: snapshot.run.status, errorCode: snapshot.run.error?.code, route, attempts, elapsedMs,
+        status: snapshot.run.status, errorCode: snapshot.run.error?.code, errorMessage: snapshot.run.error?.message,
+        route, plans, steps: executedSteps, attempts, conversationCalls, invalidResults, elapsedMs,
         versions: [startVersion, saved.draftVersion], nodes: afterGraph?.nodes.map(({ label }) => label) ?? [],
         text, problems,
       });
@@ -279,9 +346,11 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
     if (sample.replay) {
       const repeated = await service.accept(owner.uuid, conversation.uuid, input, key);
       expect(repeated.id).toBe(first.id);
-      const calls = attempts.length;
+      const callCount = attempts.length;
+      const stepCount = executedSteps.length;
       await service.execute(owner.uuid, repeated.id);
-      expect(attempts).toHaveLength(calls);
+      expect(attempts).toHaveLength(callCount);
+      expect(executedSteps).toHaveLength(stepCount);
       expect(await dataSource.getRepository(RunEntity).countBy({ conversationId: conversation.id })).toBe(1);
       expect(await service.snapshot(owner.uuid, repeated.id)).toMatchObject({
         run: firstResult.snapshot.run,

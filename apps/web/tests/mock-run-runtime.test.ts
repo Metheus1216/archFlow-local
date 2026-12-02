@@ -126,7 +126,7 @@ describe("local mock run lifecycle", () => {
     expect((await store.read(ACCOUNT)).conversations[0]?.draftVersion).toBe(1);
   });
 
-  it("guides the user to create a graph when there is no draft yet", async () => {
+  it("uses the shared standalone greeting without graph context", async () => {
     const store = setup();
     const runtime = createMockRunRuntime(store, createFixtureAgent());
     const run = await runtime.accept(
@@ -141,11 +141,97 @@ describe("local mock run lifecycle", () => {
       expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
         run: { status: "succeeded" },
         assistantMessage: {
-          content: expect.stringContaining("为订单服务生成架构图"),
+          content: "你好！可以聊技术问题，也可以一起梳理项目方案。",
           graphSnapshot: null,
           metadata: { suggestedQuestions: [] },
         },
       });
+    });
+  });
+
+  it("generates the requested inventory graph after an opening greeting", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "你好，帮我画个库存系统" },
+      randomUUID(),
+    );
+
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "succeeded" },
+      assistantMessage: {
+        graphSnapshot: {
+          nodes: expect.arrayContaining([
+            expect.objectContaining({ label: "库存系统" }),
+          ]),
+        },
+      },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 1,
+      draftGraph: {
+        nodes: expect.arrayContaining([
+          expect.objectContaining({ label: "库存系统" }),
+        ]),
+      },
+    });
+  });
+
+  it("keeps an unrelated greeting in conversation mode with a selected graph", async () => {
+    const { runtime, graphReferenceMessageId } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "你好", graphReferenceMessageId },
+      randomUUID(),
+    );
+    const frames = readFrames(await (await runtime.stream(ACCOUNT, run.runId)).text());
+
+    expect(frames.map(({ frame }) => frame)).toContainEqual({
+      type: "status",
+      stage: "thinking",
+    });
+    expect(frames.map(({ frame }) => frame)).toContainEqual({
+      type: "text-delta",
+      messageId: run.assistantMessageId,
+      content: "你好！可以聊技术问题，也可以一起梳理项目方案。",
+    });
+    expect(frames.map(({ frame }) => frame)).toContainEqual({
+      type: "status",
+      stage: "finalizing",
+    });
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "succeeded" },
+      assistantMessage: {
+        content: "你好！可以聊技术问题，也可以一起梳理项目方案。",
+        graphSnapshot: null,
+        metadata: { suggestedQuestions: [] },
+      },
+    });
+  });
+
+  it("does not use selected graph context to answer an unrelated question", async () => {
+    const { store, runtime, graphReferenceMessageId } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "什么是 Git？", graphReferenceMessageId },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+
+    const result = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(result.run.status).toBe("succeeded");
+    expect(result.assistantMessage.content).toBe("本地演示可以生成示例架构图、给查询链路加缓存，也可以解释所选架构图。");
+    expect(result.assistantMessage.graphSnapshot).toBeNull();
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 1,
+      draftGraph: { nodes: [{ label: "订单服务" }] },
     });
   });
 
@@ -186,6 +272,41 @@ describe("local mock run lifecycle", () => {
         run: { status: "succeeded" },
         assistantMessage: { metadata: { suggestedQuestions: ["关键链路有哪些失败场景？", "如何验证这套架构？"] } },
       });
+    });
+  });
+
+  it("continues graph clarification instead of treating a greeting as a system name", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "生成架构图" },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问要绘制哪个系统");
+
+    const resumed = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "你好", interruptId },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, resumed.runId)).text();
+
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "waiting_input" },
+      assistantMessage: {
+        content: "你想为哪个系统绘制架构图？",
+        graphSnapshot: null,
+      },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 0,
+      draftGraph: null,
     });
   });
 
@@ -649,6 +770,7 @@ describe("local mock run lifecycle", () => {
     };
     const engine = createAgentEngine({
       model: {
+        executeConversation: vi.fn(),
         classify: async ({ input }) => ({
           intents: ["edit_graph", "explain_graph"],
           rewrittenInput: input,

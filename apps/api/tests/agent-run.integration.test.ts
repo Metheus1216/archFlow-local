@@ -1,16 +1,22 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
+import { createAgentEngine, type AgentModel } from "@arch-flow/agent";
 import {
   AgentStateEntity,
   ConversationEntity,
   createDataSource,
   DocumentChunkEntity,
   KnowledgeFileEntity,
+  MessageEntity,
   ProjectEntity,
   UserEntity,
 } from "@arch-flow/db";
-import { createAgentEngine } from "@arch-flow/agent";
-import type { AgentTurnResult, Graph } from "@arch-flow/shared";
+import {
+  SSE_DONE,
+  type AgentTurnResult,
+  type DraftLayout,
+  type Graph,
+} from "@arch-flow/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentRunService } from "../src/modules/run/agent-run.service.js";
 import { createKnowledgeSearch } from "../src/modules/run/knowledge-search.js";
@@ -65,6 +71,408 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     nodes: [{ id: "web", label: "应用", type: "client" }],
     edges: [],
   };
+
+  const orderDatabase = {
+    id: "orders-db",
+    label: "订单库",
+    type: "database" as const,
+    description: "保存订单及支付状态",
+  };
+  const initialGraph: Graph = {
+    version: 7,
+    nodes: [
+      {
+        id: "api",
+        label: "订单服务",
+        type: "service",
+        description: "处理订单请求",
+      },
+      orderDatabase,
+      {
+        id: "users-db",
+        label: "用户库",
+        type: "database",
+        description: "保存收货地址",
+      },
+    ],
+    edges: [
+      {
+        id: "api-orders",
+        source: "api",
+        target: "orders-db",
+        label: "写入订单",
+      },
+      { id: "api-users", source: "api", target: "users-db", label: "查询地址" },
+    ],
+  };
+  const renamedGraph: Graph = {
+    ...initialGraph,
+    nodes: initialGraph.nodes.map((node) =>
+      node.id === orderDatabase.id ? { ...node, label: "主订单库" } : node,
+    ),
+  };
+  const layout: DraftLayout = [
+    { nodeId: "api", x: 12, y: 48 },
+    { nodeId: "orders-db", x: 128, y: 48 },
+    { nodeId: "users-db", x: 128, y: 160 },
+  ];
+  const BACKUP_QUESTION = "如何备份订单库？";
+
+  const seedDraft = async (draftGraph: Graph) => {
+    const fixture = await createConversation();
+    const conversations = dataSource.getRepository(ConversationEntity);
+    const id = fixture.conversation.id;
+    await conversations.update(id, {
+      currentDraftGraph: draftGraph,
+      currentDraftLayout: layout,
+      draftVersion: 4,
+    });
+    const readDraft = async () => {
+      const { draftVersion, currentDraftGraph, currentDraftLayout } =
+        await conversations.findOneByOrFail({ id });
+      return {
+        draftVersion,
+        graph: currentDraftGraph,
+        layout: currentDraftLayout,
+      };
+    };
+    return { ...fixture, readDraft };
+  };
+
+  const createRenameService = () => {
+    const model = {
+      classify: async ({ input }) => ({
+        intents: ["edit_graph"],
+        rewrittenInput: input,
+        complexity: "simple",
+        question: null,
+        constraintUpdates: {},
+      }),
+      resolveClarification: vi.fn<AgentModel["resolveClarification"]>(),
+      plan: vi.fn<AgentModel["plan"]>(),
+      executeConversation: vi.fn<AgentModel["executeConversation"]>(),
+      executeTask: vi.fn<AgentModel["executeTask"]>().mockResolvedValue({
+        text: "已调整画布结构。",
+        patch: {
+          upsertNodes: [
+            { ...orderDatabase, label: "主订单库", description: "即将迁移" },
+          ],
+          removeNodeIds: ["users-db"],
+          upsertEdges: [],
+          removeEdgeIds: [],
+        },
+      }),
+      generateExtras: async () => ({
+        title: null,
+        suggestedQuestions: [BACKUP_QUESTION],
+      }),
+    } satisfies AgentModel;
+    const engine = createAgentEngine({ model });
+    const executeTurn = engine.execute;
+    const execute = vi.spyOn(engine, "execute");
+    return {
+      service: new AgentRunService({ dataSource }, engine),
+      engine,
+      execute,
+      executeTurn,
+      executeTask: model.executeTask,
+    };
+  };
+
+  const executeWithStream = async (
+    service: AgentRunService,
+    ownerId: string,
+    runId: string,
+  ) => {
+    const snapshot = await service.snapshot(ownerId, runId);
+    const events: ReturnType<RunEvents["subscribe"]>["backlog"] = [];
+    const subscription = service.events.subscribe(
+      snapshot,
+      randomUUID(),
+      undefined,
+      (event) => events.push(event),
+    );
+    try {
+      await service.execute(ownerId, runId);
+      return events;
+    } finally {
+      subscription.unsubscribe();
+    }
+  };
+
+  const waitForRenameExtras = async (
+    service: AgentRunService,
+    ownerId: string,
+    runId: string,
+  ) => {
+    await vi.waitFor(async () => {
+      const { message } = await service.snapshot(ownerId, runId);
+      expect(message.metadata?.suggestedQuestions).toEqual([BACKUP_QUESTION]);
+    });
+  };
+
+  it("persists a standalone conversation reply without changing concurrent project state", async () => {
+    const { owner, conversation } = await createConversation();
+    const initialConstraints = {
+      projectGoal: "已有项目目标",
+      deployment: "私有云",
+    };
+    const concurrentConstraints = {
+      ...initialConstraints,
+      deployment: "混合云",
+    };
+    const state = await dataSource.getRepository(AgentStateEntity).save({
+      conversationId: conversation.id,
+      currentStep: "succeeded",
+      version: 3,
+      constraintsData: initialConstraints,
+    });
+    const text = "你好，这里也可以直接聊架构问题。";
+    const result: AgentTurnResult = {
+      status: "succeeded",
+      destination: "conversation",
+      text,
+      constraints: { projectGoal: "不应写入的模型状态" },
+      citations: [],
+      graph: null,
+    };
+    const { service, execute } = createService(result);
+    execute.mockImplementationOnce(async (_turn, options) => {
+      await options?.onTextDelta?.(text);
+      await dataSource.getRepository(AgentStateEntity).update(state.id, {
+        version: 4,
+        constraintsData: concurrentConstraints,
+      });
+      return result;
+    });
+
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "你好" },
+      randomUUID(),
+    );
+    const events = await executeWithStream(service, owner.uuid, run.id);
+    const snapshot = await service.snapshot(owner.uuid, run.id);
+
+    expect(snapshot).toMatchObject({
+      run: { status: "succeeded", finishReason: "stop" },
+      message: { content: text, graphSnapshot: null },
+    });
+    expect(events.map(({ frame }) => frame)).toContainEqual({
+      type: "text-delta",
+      messageId: run.assistantMessageId,
+      content: text,
+    });
+    expect(events.at(-2)?.frame).toMatchObject({
+      type: "done",
+      assistantMessageId: run.assistantMessageId,
+      finishReason: "stop",
+    });
+    expect(events.at(-1)?.frame).toBe(SSE_DONE);
+    expect(
+      await dataSource
+        .getRepository(AgentStateEntity)
+        .findOneByOrFail({ id: state.id }),
+    ).toMatchObject({
+      version: 4,
+      currentStep: "succeeded",
+      constraintsData: concurrentConstraints,
+    });
+  });
+
+  it("commits only the scoped rename once and replays it from PostgreSQL after buffer loss", async () => {
+    const { owner, conversation, readDraft } = await seedDraft(initialGraph);
+    const message = { content: "只把订单库改名为主订单库" };
+    const key = randomUUID();
+    const { service, engine, execute, executeTask } = createRenameService();
+    const run = await service.accept(owner.uuid, conversation.uuid, message, key);
+    const events = await executeWithStream(service, owner.uuid, run.id);
+    const snapshot = await service.snapshot(owner.uuid, run.id);
+    expect(snapshot).toMatchObject({
+      run: { status: "succeeded", finishReason: "stop" },
+      draftVersion: 5,
+      message: {
+        graphSnapshot: renamedGraph,
+        content: expect.stringContaining("草稿第 5 版"),
+      },
+    });
+    const assistant = await dataSource
+      .getRepository(MessageEntity)
+      .findOneByOrFail({ uuid: run.assistantMessageId, conversationId: conversation.id });
+    expect(assistant.graphSnapshot).toEqual(renamedGraph);
+    expect(assistant.content).toBe(snapshot.message.content);
+    const graphFrame = { type: "graph", graph: assistant.graphSnapshot, replace: true };
+    const frames = events.map(({ frame }) => frame);
+    expect(
+      frames.filter((frame) => typeof frame !== "string" && frame.type === "graph"),
+    ).toEqual([graphFrame]);
+    expect(frames.at(-1)).toBe(SSE_DONE);
+
+    const restarted = new AgentRunService({ dataSource }, engine);
+    const duplicate = await restarted.accept(owner.uuid, conversation.uuid, message, key);
+    expect(duplicate).toEqual(snapshot.run);
+    const replayed = await restarted.snapshot(owner.uuid, duplicate.id);
+    const reconnect = restarted.events.subscribe(
+      replayed,
+      randomUUID(),
+      events.at(-1)?.id,
+      () => undefined,
+    );
+    reconnect.unsubscribe();
+    expect(reconnect.backlog.map(({ frame }) => frame)).toEqual([
+      expect.objectContaining({ type: "run-start", runId: run.id }),
+      {
+        type: "text-delta",
+        messageId: run.assistantMessageId,
+        content: assistant.content,
+        replace: true,
+      },
+      graphFrame,
+      { type: "done", assistantMessageId: run.assistantMessageId, finishReason: "stop" },
+      SSE_DONE,
+    ]);
+    await restarted.execute(owner.uuid, duplicate.id);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(executeTask).not.toHaveBeenCalled();
+    expect(await readDraft()).toEqual({ draftVersion: 5, graph: renamedGraph, layout });
+    await waitForRenameExtras(service, owner.uuid, run.id);
+  });
+
+  it("keeps the existing draft and emits no graph for a scoped rename to the same name", async () => {
+    const { owner, conversation, readDraft } = await seedDraft(renamedGraph);
+    const message = { content: "只把主订单库改名为主订单库" };
+    const { service, executeTask } = createRenameService();
+    const run = await service.accept(owner.uuid, conversation.uuid, message, randomUUID());
+    const events = await executeWithStream(service, owner.uuid, run.id);
+    const snapshot = await service.snapshot(owner.uuid, run.id);
+    expect(snapshot).toMatchObject({
+      run: { status: "succeeded", finishReason: "stop" },
+      draftVersion: 4,
+      message: { graphSnapshot: null },
+    });
+    expect(
+      events.some(({ frame }) => typeof frame !== "string" && frame.type === "graph"),
+    ).toBe(false);
+    expect(events.at(-1)?.frame).toBe(SSE_DONE);
+    expect(executeTask).not.toHaveBeenCalled();
+    expect(await readDraft()).toEqual({ draftVersion: 4, graph: renamedGraph, layout });
+    await waitForRenameExtras(service, owner.uuid, run.id);
+  });
+
+  it("re-asks for an invalid rename answer and keeps the original node reference", async () => {
+    const { owner, conversation, readDraft } = await seedDraft(initialGraph);
+    await dataSource.getRepository(MessageEntity).save({
+      conversationId: conversation.id,
+      role: "user",
+      content: "我在考虑调整订单库的名字。",
+    });
+    const { service, executeTask } = createRenameService();
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "只把那个库改名" },
+      randomUUID(),
+    );
+    const waitingForName = {
+      run: { id: run.id, status: "waiting_input" },
+      draftVersion: 4,
+      message: { graphSnapshot: null },
+      interrupt: {
+        kind: "clarification",
+        payload: { question: expect.stringContaining("新名称") },
+      },
+    };
+    await service.execute(owner.uuid, run.id);
+    const first = await service.snapshot(owner.uuid, run.id);
+    expect(first).toMatchObject(waitingForName);
+
+    const invalid = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "「用户库」或者「临时替代名」" },
+      randomUUID(),
+    );
+    expect(invalid).toMatchObject({ id: run.id, status: "queued" });
+    await service.execute(owner.uuid, run.id);
+    const reasked = await service.snapshot(owner.uuid, run.id);
+    expect(reasked).toMatchObject(waitingForName);
+    expect(reasked.interrupt?.interruptId).not.toBe(first.interrupt?.interruptId);
+    expect(await readDraft()).toEqual({ draftVersion: 4, graph: initialGraph, layout });
+
+    const corrected = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "主订单库" },
+      randomUUID(),
+    );
+    expect(corrected).toMatchObject({ id: run.id, status: "queued" });
+    await service.execute(owner.uuid, run.id);
+    expect(await service.snapshot(owner.uuid, run.id)).toMatchObject({
+      run: { id: run.id, status: "succeeded", finishReason: "stop" },
+      message: { id: run.assistantMessageId, graphSnapshot: renamedGraph },
+      draftVersion: 5,
+      interrupt: null,
+    });
+    expect(await readDraft()).toEqual({ draftVersion: 5, graph: renamedGraph, layout });
+    expect(executeTask).not.toHaveBeenCalled();
+    await waitForRenameExtras(service, owner.uuid, run.id);
+  });
+
+  it("cancels a scoped rename after its candidate is ready and before commit", async () => {
+    const { owner, conversation, readDraft } = await seedDraft(initialGraph);
+    const { service, execute, executeTurn, executeTask } = createRenameService();
+    let notifyCandidate: (candidate: AgentTurnResult) => void = () => undefined;
+    const candidateReady = new Promise<AgentTurnResult>((resolve) => {
+      notifyCandidate = resolve;
+    });
+    let releaseCandidate: () => void = () => undefined;
+    const commitGate = new Promise<void>((resolve) => {
+      releaseCandidate = resolve;
+    });
+    execute.mockImplementationOnce(async (turn, options) => {
+      const candidate = await executeTurn(turn, options);
+      notifyCandidate(candidate);
+      await commitGate;
+      return candidate;
+    });
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "只把订单库改名为主订单库" },
+      randomUUID(),
+    );
+    const running = executeWithStream(service, owner.uuid, run.id);
+    let events: Awaited<typeof running>;
+    try {
+      expect(await Promise.race([candidateReady, running])).toMatchObject({
+        status: "succeeded",
+        graph: renamedGraph,
+      });
+      await expect(service.cancel(owner.uuid, run.id)).resolves.toMatchObject({
+        status: "canceled",
+      });
+    } finally {
+      releaseCandidate();
+      events = await running;
+    }
+    const snapshot = await service.snapshot(owner.uuid, run.id);
+    expect(snapshot).toMatchObject({
+      run: { status: "canceled", finishReason: "canceled", error: null },
+      message: { graphSnapshot: null },
+      draftVersion: 4,
+    });
+    expect(snapshot.message.content).not.toContain("已保存到画布");
+    expect(
+      events.some(({ frame }) => typeof frame !== "string" && frame.type === "graph"),
+    ).toBe(false);
+    expect(events.slice(-2).map(({ frame }) => frame)).toEqual([
+      { type: "done", assistantMessageId: run.assistantMessageId, finishReason: "canceled" },
+      SSE_DONE,
+    ]);
+    expect(await readDraft()).toEqual({ draftVersion: 4, graph: initialGraph, layout });
+    expect(executeTask).not.toHaveBeenCalled();
+  });
 
   it("checks ownership and replays the same accepted run for a duplicate key", async () => {
     const { owner, conversation } = await createConversation();

@@ -1,4 +1,8 @@
-import { AgentTaskResult, type AgentTurn } from "@arch-flow/shared";
+import {
+  AgentTaskResult,
+  type AgentDecision,
+  type AgentTurn,
+} from "@arch-flow/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentEngine, createOpenAIAdapter } from "../src/index.js";
 
@@ -79,13 +83,270 @@ const setup = (
     });
   });
   vi.stubGlobal("fetch", fetch);
-  const engine = createAgentEngine(
-    createOpenAIAdapter({ chat: { apiKey: "test-only", model: "mock-chat" } }),
-  );
-  return { engine, fetch };
+  const adapter = createOpenAIAdapter({
+    chat: { apiKey: "test-only", model: "mock-chat" },
+  });
+  return { engine: createAgentEngine(adapter), model: adapter.model, fetch };
 };
 
 afterEach(() => vi.unstubAllGlobals());
+
+const readChatRequest = (body: BodyInit | null | undefined) =>
+  JSON.parse(String(body)) as {
+    messages: { role: string; content: string }[];
+  };
+
+const readChatPayload = (body: BodyInit | null | undefined): unknown =>
+  JSON.parse(readChatRequest(body).messages[1]?.content ?? "{}");
+
+it("passes the original request, clarification and graph order to the replanning call", async () => {
+  const provider = providerStream();
+  provider.close();
+  const original = "先解释当前架构图，再修改应用 API。";
+  const clarificationAnswer = "只把应用 API 改名为订单 API。";
+  const { model, fetch } = setup(provider.response, {
+    tasks: [
+      { intent: "explain_graph", instruction: "解释原图", requiresKnowledge: false },
+      { intent: "edit_graph", instruction: "只改应用 API 名称", requiresKnowledge: false },
+    ],
+  });
+
+  await model.plan({
+    turn: { ...turn, input: original },
+    decision: {
+      intents: ["explain_graph", "edit_graph"],
+      complexity: "complex",
+      rewrittenInput: "修改应用 API 后再解释新图",
+      constraintUpdates: {},
+      question: null,
+    },
+    clarificationAnswer,
+    graphExplanationOrder: { beforeFirstWrite: true, afterLastWrite: false },
+    repairReason: "explain_initial",
+  });
+
+  expect(readChatPayload(fetch.mock.calls[0]?.[1]?.body)).toMatchObject({
+    input: original,
+    clarificationAnswer,
+    graphExplanationOrder: { beforeFirstWrite: true, afterLastWrite: false },
+    repairReason: "explain_initial",
+  });
+});
+
+it("sends only the current explanation task rather than the pending edit request", async () => {
+  const provider = providerStream();
+  provider.close();
+  const { model, fetch } = setup(provider.response);
+
+  await model.executeTask({
+    turn: { ...turn, input: "先解释当前架构图，再把应用 API 改名为订单 API。" },
+    decision: {
+      intents: ["explain_graph", "edit_graph"],
+      complexity: "complex",
+      rewrittenInput: "说明当前图，再改名为订单 API。",
+      constraintUpdates: {},
+      question: null,
+    },
+    task: { intent: "explain_graph", instruction: "解释应用 API 的职责。", requiresKnowledge: false },
+    evidence: [],
+    priorResults: [],
+  });
+
+  const payload = readChatPayload(fetch.mock.calls[0]?.[1]?.body);
+  expect(payload).toMatchObject({
+    task: { intent: "explain_graph", instruction: "解释应用 API 的职责。" },
+    graph: turn.draftGraph,
+  });
+  expect(payload).not.toHaveProperty("input");
+  expect(payload).not.toHaveProperty("understoodRequest");
+});
+
+describe("role-scoped model requests", () => {
+  const decision: AgentDecision = {
+    intents: ["explain_graph", "edit_graph"],
+    rewrittenInput: "解释当前图并改名",
+    complexity: "complex",
+    question: null,
+    constraintUpdates: {},
+  };
+  const roles = [
+    "general_chat",
+    "query_knowledge",
+    "explain_graph",
+    "edit_graph",
+    "generate_graph",
+  ] as const;
+
+  it.each(roles)("limits the %s request to its authorized context", async (intent) => {
+    const provider = providerStream();
+    provider.close();
+    const { model, fetch } = setup(provider.response);
+    const authorizedGraph = {
+      nodes: [{ id: "selected", type: "service" as const, label: "选中版本" }],
+      edges: [],
+    };
+
+    await model.executeTask({
+      turn: {
+        ...turn,
+        input: "原始请求包含其他目标",
+        attachments: ["attachment-1"],
+        referencedGraph: { messageId: "message-1", graph: authorizedGraph },
+      },
+      decision,
+      task: { intent, instruction: "执行当前步骤", requiresKnowledge: false },
+      evidence:
+        intent === "query_knowledge"
+          ? [
+              {
+                fileId: "file-1",
+                fileName: "需求.pdf",
+                snippet: "服务需支持登录。",
+                score: 0.9,
+              },
+            ]
+          : [],
+      priorResults: [],
+    });
+
+    const payload = readChatPayload(fetch.mock.calls[0]?.[1]?.body);
+    if (intent === "general_chat" || intent === "query_knowledge") {
+      expect(payload).not.toHaveProperty("canvas");
+      expect(payload).not.toHaveProperty("graph");
+      expect(payload).not.toHaveProperty("graphReference");
+      expect(payload).not.toHaveProperty("messageId");
+      expect(payload).not.toHaveProperty("projectId");
+      expect(payload).not.toHaveProperty("attachments");
+      expect(JSON.stringify(payload)).not.toContain("file-1");
+    }
+    if (intent === "explain_graph") {
+      expect(payload).toHaveProperty("graph", authorizedGraph);
+      expect(payload).not.toHaveProperty("graphReference");
+      expect(payload).not.toHaveProperty("messageId");
+    }
+    if (intent === "edit_graph") {
+      expect(payload).toHaveProperty("graph", turn.draftGraph);
+      expect(payload).not.toHaveProperty("graphReference");
+      expect(payload).not.toHaveProperty("messageId");
+      expect(JSON.stringify(payload)).not.toContain("选中版本");
+    }
+    if (intent === "explain_graph") {
+      expect(payload).not.toHaveProperty("input");
+      expect(payload).not.toHaveProperty("understoodRequest");
+    }
+    if (intent === "generate_graph")
+      expect(payload).not.toHaveProperty("graph");
+  });
+
+  it("requests a conversation or project destination from the route model", async () => {
+    const provider = providerStream();
+    provider.close();
+    const { model, fetch } = setup(provider.response, {
+      destination: "conversation",
+      intents: ["general_chat"],
+      rewrittenInput: "解释 CAP 定理",
+      complexity: "simple",
+      question: null,
+      constraintUpdates: {},
+    });
+
+    await model.classify({
+      ...turn,
+      input: "解释 CAP 定理",
+      constraints: { projectGoal: "内部订单平台", deployment: "单机部署" },
+      attachments: ["attachment-1"],
+      referencedGraph: { messageId: "message-1", graph: turn.draftGraph! },
+    });
+
+    const request = readChatRequest(fetch.mock.calls[0]?.[1]?.body);
+    const routeInstructions = request.messages[0]?.content ?? "";
+    expect(routeInstructions).toContain('"destination"');
+    expect(routeInstructions).toContain('"conversation"');
+    expect(routeInstructions).toContain('"project"');
+    expect(readChatPayload(fetch.mock.calls[0]?.[1]?.body)).toEqual({
+      input: "解释 CAP 定理",
+      history: [],
+      hasCanvas: true,
+      hasSelectedGraph: true,
+      knownConstraintKeys: ["projectGoal", "deployment"],
+      hasAttachments: true,
+    });
+  });
+});
+
+describe("standalone conversation model requests", () => {
+  it("sends only input and history and streams the response", async () => {
+    const provider = providerStream();
+    const { model, fetch } = setup(provider.response);
+    const received: string[] = [];
+    provider.send("CAP 定理描述一致性、可用性和分区容错之间的取舍。");
+    provider.send(null, "stop");
+    provider.close();
+
+    await expect(
+      model.executeConversation(
+        {
+          input: "解释 CAP 定理",
+          history: [{ role: "user", content: "介绍分布式系统" }],
+        },
+        undefined,
+        (delta) => {
+          received.push(delta);
+        },
+      ),
+    ).resolves.toEqual({
+      text: "CAP 定理描述一致性、可用性和分区容错之间的取舍。",
+    });
+
+    const payload = readChatPayload(fetch.mock.calls[0]?.[1]?.body);
+    expect(payload).toEqual({
+      input: "解释 CAP 定理",
+      history: [{ role: "user", content: "介绍分布式系统" }],
+    });
+    expect(received).toEqual([
+      "CAP 定理描述一致性、可用性和分区容错之间的取舍。",
+    ]);
+  });
+
+  it("cancels the provider request and stops conversation text delivery", async () => {
+    const provider = providerStream();
+    const { model, fetch } = setup(provider.response);
+    const controller = new AbortController();
+    const canceled = new Error("用户取消生成");
+    const received: string[] = [];
+    provider.send("第一段");
+    provider.send("第二段");
+    provider.send(null, "stop");
+    provider.close();
+
+    await expect(
+      model.executeConversation(
+        { input: "解释 CAP 定理", history: [] },
+        controller.signal,
+        (delta) => {
+          received.push(delta);
+          controller.abort(canceled);
+        },
+      ),
+    ).rejects.toBe(canceled);
+    expect(received).toEqual(["第一段"]);
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+  });
+
+  it("enforces the shared text limit for streamed conversation responses", async () => {
+    const provider = providerStream();
+    const text = "聊".repeat(AgentTaskResult.shape.text.maxLength ?? 0);
+    provider.send(text);
+    provider.send("超出限制");
+    provider.send(null, "stop");
+    provider.close();
+    const { model } = setup(provider.response);
+
+    await expect(
+      model.executeConversation({ input: "继续", history: [] }, undefined, () => {}),
+    ).rejects.toMatchObject({ code: "AGENT_INVALID_RESULT" });
+  });
+});
 
 describe("OpenAI narrative streaming", () => {
   it("publishes a provider chunk before the next chunk or terminal result exists", async () => {
@@ -183,11 +444,14 @@ describe("OpenAI narrative streaming", () => {
       engine.execute({ ...turn, input: "解释这张架构图", referencedGraph }),
     ).resolves.toMatchObject({ status: "succeeded", graph: null });
 
-    const requestBody = String(fetch.mock.calls[0]?.[1]?.body);
-    expect(requestBody).toContain("只读");
-    expect(requestBody).toContain("snapshot-1");
-    expect(requestBody).toContain("旧版 API");
-    expect(requestBody).not.toContain("应用 API");
+    const request = readChatRequest(fetch.mock.calls[0]?.[1]?.body);
+    expect(request.messages[0]?.content).toContain("只读");
+    expect(readChatPayload(fetch.mock.calls[0]?.[1]?.body)).toMatchObject({
+      graph: referencedGraph.graph,
+    });
+    expect(request.messages[1]?.content).not.toContain("snapshot-1");
+    expect(request.messages[1]?.content).toContain("旧版 API");
+    expect(request.messages[1]?.content).not.toContain("应用 API");
   });
 
   it.each([null, "length"])(

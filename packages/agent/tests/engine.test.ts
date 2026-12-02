@@ -49,6 +49,7 @@ const mockModel = () => ({
   classify: vi.fn<AgentModel["classify"]>().mockResolvedValue(decision()),
   resolveClarification: vi.fn<AgentModel["resolveClarification"]>(),
   plan: vi.fn<AgentModel["plan"]>(),
+  executeConversation: vi.fn().mockResolvedValue({ text: "这是通用问题的回答。" }),
   executeTask: vi
     .fn<AgentModel["executeTask"]>()
     .mockResolvedValue({ text: "应用 API 承担业务逻辑。" }),
@@ -56,6 +57,140 @@ const mockModel = () => ({
 });
 
 describe("ArchFlow execution", () => {
+  it.each(["你好", "谢谢"])("replies to %s without model or embedding calls", async (input) => {
+    const model = mockModel();
+    const embed = vi.fn();
+    const searchKnowledge = vi.fn();
+    const onTextDelta = vi.fn();
+    const result = await createAgentEngine({ model, embed, searchKnowledge }).execute(
+      turn(input),
+      { onTextDelta },
+    );
+
+    expect(result).toMatchObject({
+      status: "succeeded",
+      text: expect.any(String),
+      graph: null,
+      citations: [],
+    });
+    expect(result.text).not.toBe("");
+    expect(embed).not.toHaveBeenCalled();
+    expect(searchKnowledge).not.toHaveBeenCalled();
+    expect(model.classify).not.toHaveBeenCalled();
+    expect(model.plan).not.toHaveBeenCalled();
+    expect(model.executeConversation).not.toHaveBeenCalled();
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(onTextDelta.mock.calls.map(([delta]) => delta).join("")).toBe(result.text);
+  });
+
+  it("answers an independent technical question with only the input and conversation history", async () => {
+    const model = mockModel();
+    const searchKnowledge = vi.fn();
+    const original = turn("什么是乐观锁？", {
+      constraints: { deployment: "单机部署" },
+      history: [{ role: "user", content: "我在学习数据库并发控制。" }],
+    });
+    model.classify.mockResolvedValue({
+      ...decision({ intents: ["general_chat"], rewrittenInput: original.input }),
+      destination: "conversation",
+    });
+
+    const result = await createAgentEngine({ model, searchKnowledge }).execute(original);
+
+    expect(model.executeConversation).toHaveBeenCalledTimes(1);
+    expect(model.executeConversation.mock.calls[0]?.[0]).toEqual({
+      input: original.input,
+      history: original.history,
+    });
+    expect(model.plan).not.toHaveBeenCalled();
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(searchKnowledge).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "succeeded",
+      text: "这是通用问题的回答。",
+      constraints: original.constraints,
+      graph: null,
+      citations: [],
+    });
+  });
+
+  it("executes a classified canvas edit despite its conversation destination", async () => {
+    const model = mockModel();
+    model.classify.mockResolvedValue({ ...decision(), destination: "conversation" });
+    model.executeTask.mockResolvedValue({ text: "已添加缓存。", patch: cachePatch });
+
+    const result = await createAgentEngine({ model }).execute(turn("给应用 API 增加 Redis 缓存"));
+
+    expect(model.executeConversation).not.toHaveBeenCalled();
+    expect(model.executeTask.mock.calls[0]?.[0].task.intent).toBe("edit_graph");
+    expect(result).toMatchObject({ status: "succeeded", graph: { nodes: [...draftGraph.nodes, { id: "cache" }] } });
+  });
+
+  it.each(["project", undefined] as const)(
+    "routes project advice through task execution with destination %s",
+    async (destination) => {
+      const model = mockModel();
+      const original = turn("我们的项目适合采用哪种部署策略？", {
+        constraints: { deployment: "单机部署" },
+      });
+      model.classify.mockResolvedValue({
+        ...decision({ intents: ["general_chat"], rewrittenInput: original.input }),
+        ...(destination ? { destination } : {}),
+      });
+
+      const result = await createAgentEngine({ model }).execute(original);
+
+      expect(model.executeConversation).not.toHaveBeenCalled();
+      expect(model.executeTask.mock.calls[0]?.[0]).toMatchObject({
+        task: { intent: "general_chat" },
+        turn: { draftGraph, constraints: original.constraints },
+      });
+      expect(result).toMatchObject({ status: "succeeded", graph: null });
+    },
+  );
+
+  it("does not enter the project path for explicitly independent architecture concepts", async () => {
+    const model = mockModel();
+    const original = turn("聊聊 Redis 的取舍。只谈概念，不修改当前架构图。");
+    model.classify.mockResolvedValue({
+      ...decision({ intents: ["general_chat"], rewrittenInput: original.input }),
+      destination: "conversation",
+    });
+
+    const result = await createAgentEngine({ model }).execute(original);
+
+    expect(model.executeConversation).toHaveBeenCalledOnce();
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "succeeded", destination: "conversation", graph: null });
+  });
+
+  it("sends a greeting answering a pending clarification to the resolver", async () => {
+    const model = mockModel();
+    const engine = createAgentEngine({ model });
+    const original = turn("画个架构图", { draftGraph: null });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a clarification");
+    model.resolveClarification.mockResolvedValue({
+      ...pending.checkpoint.decision,
+      question: pending.checkpoint.question,
+    });
+
+    const result = await engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "你好" },
+    });
+
+    expect(model.resolveClarification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        turn: expect.objectContaining({ input: original.input }),
+        checkpoint: pending.checkpoint,
+        answer: "你好",
+      }),
+      undefined,
+    );
+    expect(model.executeConversation).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "waiting_input", text: pending.checkpoint.question });
+  });
+
   it("runs an explicit whole-turn request without embedding, classifying or planning", async () => {
     const model = mockModel();
     const embed = vi.fn();

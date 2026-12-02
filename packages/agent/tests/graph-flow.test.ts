@@ -5,12 +5,14 @@ import type {
   GraphPatch,
 } from "@arch-flow/shared";
 import { describe, expect, it, vi } from "vitest";
+import { checkCanvasRenameScope } from "../src/canvas-read.js";
 import {
   AgentExecutionError,
   createAgentEngine,
   isHistoricalGraphRequest,
   type AgentModel,
 } from "../src/index.js";
+import { applyGraphPatch } from "../src/state.js";
 
 const draftGraph = {
   nodes: [{ id: "api", type: "service" as const, label: "应用 API" }],
@@ -45,6 +47,14 @@ const turn = (input: string, changes: Partial<AgentTurn> = {}): AgentTurn => ({
   ...changes,
 });
 
+const planFor = (order: readonly AgentTask["intent"][]) => ({
+  tasks: order.map((intent): AgentTask => ({
+    intent,
+    instruction: intent,
+    requiresKnowledge: false,
+  })),
+});
+
 const modelFor = (intents: AgentDecision["intents"], taskOrder = intents) => {
   const decision: AgentDecision = {
     intents,
@@ -53,17 +63,13 @@ const modelFor = (intents: AgentDecision["intents"], taskOrder = intents) => {
     question: null,
     constraintUpdates: {},
   };
-  const tasks: AgentTask[] = taskOrder.map((intent) => ({
-    intent,
-    instruction: intent,
-    requiresKnowledge: false,
-  }));
   return {
     classify: vi.fn<AgentModel["classify"]>().mockResolvedValue(decision),
     resolveClarification: vi
       .fn<AgentModel["resolveClarification"]>()
       .mockResolvedValue(decision),
-    plan: vi.fn<AgentModel["plan"]>().mockResolvedValue({ tasks }),
+    plan: vi.fn<AgentModel["plan"]>().mockResolvedValue(planFor(taskOrder)),
+    executeConversation: vi.fn().mockResolvedValue({ text: "Git 是分布式版本控制系统。" }),
     executeTask: vi
       .fn<AgentModel["executeTask"]>()
       .mockResolvedValue({ text: "API 负责业务逻辑。" }),
@@ -138,14 +144,47 @@ describe("Graph targets", () => {
 
   it("uses selected history for a read-only question with an empty current draft", async () => {
     const model = modelFor(["general_chat"]);
+    model.classify.mockResolvedValueOnce({
+      intents: ["general_chat"],
+      rewrittenInput: "为什么这样设计？",
+      complexity: "simple",
+      question: null,
+      constraintUpdates: {},
+      destination: "conversation",
+    });
     const result = await createAgentEngine({ model }).execute(
       turn("为什么这样设计？", { draftGraph: null, referencedGraph }),
     );
 
     expect(result).toMatchObject({ status: "succeeded", graph: null });
+    expect(model.executeConversation).not.toHaveBeenCalled();
     expect(model.executeTask.mock.calls[0]?.[0]).toMatchObject({
       task: { intent: "explain_graph" },
       turn: { draftGraph: null, referencedGraph },
+    });
+  });
+
+  it("answers an unrelated Git question with a historical graph selected", async () => {
+    const model = modelFor(["general_chat"]);
+    const input = "什么是 Git？";
+    model.classify.mockResolvedValueOnce({
+      intents: ["general_chat"],
+      rewrittenInput: input,
+      complexity: "simple",
+      question: null,
+      constraintUpdates: {},
+      destination: "conversation",
+    });
+
+    const result = await createAgentEngine({ model }).execute(turn(input, { referencedGraph }));
+
+    expect(model.executeConversation).toHaveBeenCalledTimes(1);
+    expect(model.executeConversation.mock.calls[0]?.[0]).toEqual({ input, history: [] });
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "succeeded",
+      text: "Git 是分布式版本控制系统。",
+      graph: null,
     });
   });
 
@@ -181,6 +220,7 @@ describe("Graph targets", () => {
         message: expect.stringContaining("移除引用"),
       });
       expect(model.plan).not.toHaveBeenCalled();
+      expect(model.executeConversation).not.toHaveBeenCalled();
       expect(model.executeTask).not.toHaveBeenCalled();
     },
   );
@@ -225,6 +265,134 @@ describe("Graph targets", () => {
 });
 
 describe("Dependent graph tasks", () => {
+  it.each([
+    {
+      input: "先解释当前架构图的订单链路，再添加 Redis 缓存。说明时请用修改前的节点名。",
+      wrongOrder: ["edit_graph", "explain_graph"],
+      correctedOrder: ["explain_graph", "edit_graph"],
+      repairReason: "explain_initial",
+      explanationGraphs: [["api"]],
+    },
+    {
+      input: "添加 Redis 缓存，再解释改完的流程",
+      wrongOrder: ["explain_graph", "edit_graph"],
+      correctedOrder: ["edit_graph", "explain_graph"],
+      repairReason: "explain_candidate",
+      explanationGraphs: [["api", "cache"]],
+    },
+    {
+      input: "新增名为 Redis 的缓存节点，只增加库存服务到 Redis 的连线，原来的节点和连线不动，然后解释加缓存后的库存查询。",
+      wrongOrder: ["explain_graph", "edit_graph"],
+      correctedOrder: ["edit_graph", "explain_graph"],
+      repairReason: "explain_candidate",
+      explanationGraphs: [["api", "cache"]],
+    },
+    {
+      input: "先解释当前架构图，再添加 Redis 缓存，不用再解释修改后的图",
+      wrongOrder: ["explain_graph", "edit_graph", "explain_graph"],
+      correctedOrder: ["explain_graph", "edit_graph"],
+      repairReason: "explain_initial",
+      explanationGraphs: [["api"]],
+    },
+    {
+      input: "先解释当前架构图，再添加 Redis 缓存，最后解释修改后的图",
+      wrongOrder: ["edit_graph", "explain_graph"],
+      correctedOrder: ["explain_graph", "edit_graph", "explain_graph"],
+      repairReason: "explain_initial",
+      explanationGraphs: [["api"], ["api", "cache"]],
+    },
+  ] as const)("repairs an inverted explanation order before running any step ($repairReason)", async (sample) => {
+    const model = modelFor(["edit_graph", "explain_graph"], [...sample.wrongOrder]);
+    const onTextDelta = vi.fn();
+    model.plan.mockImplementationOnce(async () => planFor(sample.wrongOrder));
+    model.plan.mockImplementationOnce(async () => {
+      expect(model.executeTask).not.toHaveBeenCalled();
+      expect(onTextDelta).not.toHaveBeenCalled();
+      return planFor(sample.correctedOrder);
+    });
+    model.executeTask.mockImplementation(async ({ turn: context, task }) =>
+      task.intent === "edit_graph"
+        ? { text: "增加 Redis 缓存。", patch: cachePatch }
+        : { text: context.draftGraph?.nodes.map(({ label }) => label).join("、") },
+    );
+
+    const result = await createAgentEngine({ model }).execute(turn(sample.input), { onTextDelta });
+    expect(model.plan).toHaveBeenCalledTimes(2);
+    expect(model.plan).toHaveBeenLastCalledWith(expect.objectContaining({ repairReason: sample.repairReason }), undefined);
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(sample.correctedOrder);
+    expect(model.executeTask.mock.calls.flatMap(([{ task, turn: context }]) =>
+      task.intent === "explain_graph" ? [context.draftGraph?.nodes.map(({ id }) => id)] : [],
+    )).toEqual(sample.explanationGraphs);
+    expect(result).toMatchObject({ status: "succeeded", graph: { nodes: [{ id: "api" }, { id: "cache" }] } });
+  });
+
+  it.each([
+    "先解释当前架构图，再添加 Redis 缓存",
+    "请先讲讲这张图里的订单链路，再添加 Redis 缓存",
+    "先解释订单链路，再只新增 Redis 缓存",
+  ])("keeps the user's order when a rewrite changes it (%s)", async (input) => {
+    const model = modelFor(["explain_graph", "edit_graph"]);
+    model.classify.mockResolvedValue({
+      intents: ["explain_graph", "edit_graph"],
+      rewrittenInput: "添加 Redis 缓存，再解释改完的架构图",
+      complexity: "complex",
+      question: null,
+      constraintUpdates: {},
+    } satisfies AgentDecision);
+    model.executeTask.mockResolvedValueOnce({ text: "原图由应用 API 处理业务。" });
+    model.executeTask.mockResolvedValueOnce({ text: "增加 Redis 缓存。", patch: cachePatch });
+
+    await expect(createAgentEngine({ model }).execute(turn(input))).resolves.toMatchObject({ status: "succeeded" });
+    expect(model.plan).toHaveBeenCalledTimes(1);
+    expect(model.plan.mock.calls[0]?.[0]).toMatchObject({
+      graphExplanationOrder: { beforeFirstWrite: true, afterLastWrite: false },
+    });
+  });
+
+  it("uses an explicit change of order in the user's clarification", async () => {
+    const model = modelFor(["edit_graph", "explain_graph"]);
+    model.classify.mockResolvedValueOnce({
+      intents: ["edit_graph", "explain_graph"],
+      rewrittenInput: "先解释原图，再添加 Redis 缓存",
+      complexity: "complex",
+      question: "需要保留这个顺序吗？",
+      constraintUpdates: {},
+    } satisfies AgentDecision);
+    model.executeTask.mockResolvedValueOnce({ text: "增加 Redis 缓存。", patch: cachePatch });
+    const engine = createAgentEngine({ model });
+    const original = turn("先解释当前架构图，再添加 Redis 缓存");
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a clarification");
+    const answer = "改成先添加 Redis 缓存，再解释改完的流程，不用解释原图。";
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer },
+    })).resolves.toMatchObject({ status: "succeeded" });
+    expect(model.plan).toHaveBeenCalledTimes(1);
+    expect(model.plan.mock.calls[0]?.[0]).toMatchObject({
+      clarificationAnswer: answer,
+      graphExplanationOrder: { beforeFirstWrite: false, afterLastWrite: true },
+    });
+    expect(model.executeTask.mock.calls[1]?.[0]).toMatchObject({
+      task: { intent: "explain_graph" },
+      turn: { draftGraph: { nodes: [{ id: "api" }, { id: "cache" }] } },
+    });
+  });
+
+  it("repairs a plan that explains a new diagram before creating it on an empty canvas", async () => {
+    const model = modelFor(["generate_graph", "explain_graph"], ["explain_graph", "generate_graph"]);
+    model.plan.mockResolvedValueOnce(planFor(["explain_graph", "generate_graph"]));
+    model.plan.mockResolvedValueOnce(planFor(["generate_graph", "explain_graph"]));
+    model.executeTask.mockResolvedValueOnce({ text: "订单服务架构。", graph: draftGraph });
+
+    await expect(createAgentEngine({ model }).execute(turn("生成架构图，然后解释新图的订单链路", {
+      draftGraph: null,
+      constraints: { projectGoal: "订单服务" },
+    }))).resolves.toMatchObject({ graph: draftGraph });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["generate_graph", "explain_graph"]);
+    expect(model.executeTask.mock.calls[1]?.[0].turn.draftGraph).toEqual(draftGraph);
+  });
+
   it("does not explain the old draft when the plan reverses an explicit edit dependency", async () => {
     const model = modelFor(
       ["edit_graph", "explain_graph"],
@@ -236,6 +404,7 @@ describe("Dependent graph tasks", () => {
         turn("添加 Redis 缓存，再解释改完的流程"),
       ),
     ).rejects.toMatchObject({ code: "AGENT_INVALID_PLAN" });
+    expect(model.plan).toHaveBeenCalledTimes(2);
     expect(model.executeTask).not.toHaveBeenCalled();
   });
 
@@ -250,6 +419,43 @@ describe("Dependent graph tasks", () => {
         turn("添加 Redis 缓存，再解释改完的流程"),
       ),
     ).rejects.toMatchObject({ code: "AGENT_INVALID_PLAN" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it.each(["task missing", "unrequested write", "low time budget"])(
+    "does not repair a plan when a boundary prevents it (%s)",
+    async (condition) => {
+      const model = modelFor(["explain_graph", "edit_graph"]);
+      const wrongOrder: AgentTask["intent"][] = condition === "task missing"
+        ? ["explain_graph"]
+        : condition === "unrequested write"
+          ? ["edit_graph", "explain_graph", "generate_graph"]
+          : ["edit_graph", "explain_graph"];
+      model.plan.mockResolvedValue(planFor(wrongOrder));
+      const deadlineAt = condition === "low time budget" ? Date.now() + 250 : undefined;
+
+      await expect(createAgentEngine({ model }).execute(
+        turn("先解释当前架构图，再添加 Redis 缓存"), { deadlineAt },
+      )).rejects.toMatchObject({ code: "AGENT_INVALID_PLAN" });
+      expect(model.plan).toHaveBeenCalledTimes(1);
+      expect(model.executeTask).not.toHaveBeenCalled();
+    },
+  );
+
+  it("discards a corrected plan received after cancellation", async () => {
+    const controller = new AbortController();
+    const reason = new DOMException("测试取消", "AbortError");
+    const model = modelFor(["explain_graph", "edit_graph"], ["edit_graph", "explain_graph"]);
+    model.plan.mockResolvedValueOnce(planFor(["edit_graph", "explain_graph"]));
+    model.plan.mockImplementationOnce(async () => {
+      controller.abort(reason);
+      return planFor(["explain_graph", "edit_graph"]);
+    });
+
+    await expect(createAgentEngine({ model }).execute(turn("先解释当前架构图，再添加 Redis 缓存"), {
+      signal: controller.signal,
+    })).rejects.toBe(reason);
+    expect(model.plan).toHaveBeenCalledTimes(2);
     expect(model.executeTask).not.toHaveBeenCalled();
   });
 
@@ -363,5 +569,300 @@ describe("Dependent graph tasks", () => {
     });
     expect(model.executeTask).toHaveBeenCalledTimes(1);
     expect(onTextDelta).not.toHaveBeenCalled();
+  });
+});
+
+describe("Scoped canvas rename", () => {
+  const orderStore = {
+    id: "orders-db",
+    type: "database" as const,
+    label: "订单库",
+    description: "保存订单和支付状态",
+  };
+  const userStore = {
+    id: "users-db",
+    type: "database" as const,
+    label: "用户库",
+  };
+  const orderGraph = {
+    version: 3,
+    nodes: [...draftGraph.nodes, orderStore, userStore],
+    edges: [
+      { id: "api-orders", source: "api", target: orderStore.id, label: "写订单" },
+      { id: "api-users", source: "api", target: userStore.id, label: "读地址" },
+    ],
+  };
+  const renamedGraph = {
+    ...orderGraph,
+    nodes: [draftGraph.nodes[0], { ...orderStore, label: "主订单库" }, userStore],
+  };
+  const unsafePatch: GraphPatch = {
+    upsertNodes: [{ ...orderStore, label: "主订单库", description: "替换描述" }],
+    removeNodeIds: [userStore.id],
+    upsertEdges: [],
+    removeEdgeIds: [],
+  };
+
+  it("renames only the matching node without asking the model to edit", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "改图完成。", patch: unsafePatch });
+    const result = await createAgentEngine({ model }).execute(
+      turn("只把订单库改名为主订单库", { draftGraph: orderGraph }),
+    );
+
+    expect(result).toMatchObject({ status: "succeeded" });
+    expect(result.status === "succeeded" && result.graph).toEqual(renamedGraph);
+    expect(model.classify).not.toHaveBeenCalled();
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("asks for a node ID on duplicate labels and rechecks the latest draft on resume", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "改图完成。", patch: unsafePatch });
+    const engine = createAgentEngine({ model });
+    const duplicateGraph = {
+      ...orderGraph,
+      nodes: [...orderGraph.nodes.slice(0, 2), { ...userStore, label: "订单库" }],
+    };
+    const original = turn("把订单库改名为主订单库", { draftGraph: duplicateGraph });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected an ambiguous node clarification");
+    expect(pending.text).toContain("节点 ID");
+    expect(pending.text).toContain(orderStore.id);
+    expect(pending.text).toContain(userStore.id);
+
+    const updatedStore = { ...orderStore, description: "用户刚手动修改的描述" };
+    const updatedGraph = {
+      ...duplicateGraph,
+      nodes: [draftGraph.nodes[0], updatedStore, duplicateGraph.nodes[2]],
+    };
+    const result = await engine.execute({ ...original, draftGraph: updatedGraph, draftVersion: 2 }, {
+      resume: { checkpoint: pending.checkpoint, answer: "节点 orders-db" },
+    });
+
+    expect(result.status === "succeeded" && result.graph).toEqual({
+      ...updatedGraph,
+      nodes: [draftGraph.nodes[0], { ...updatedStore, label: "主订单库" }, duplicateGraph.nodes[2]],
+    });
+    expect(model.resolveClarification).not.toHaveBeenCalled();
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("takes a missing name from the clarification and keeps the original target", async () => {
+    const model = modelFor(["edit_graph"]);
+    const engine = createAgentEngine({ model });
+    const original = turn("把订单库改名", { draftGraph: orderGraph });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a missing name clarification");
+    expect(pending.text).toContain("新名称");
+
+    const result = await engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "主订单库" },
+    });
+    expect(result.status === "succeeded" && result.graph).toEqual(renamedGraph);
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "接着说。",
+    "之前在考虑调整订单库和用户库的名字。",
+    "我想调整归档订单库的名字。",
+  ])("asks about a referent when user history does not name one matching database (%s)", async (content) => {
+    const model = modelFor(["edit_graph"]);
+    const original = turn("只把那个库改名为主订单库", {
+      draftGraph: orderGraph,
+      history: [
+        { role: "user", content },
+        { role: "assistant", content: "可以改订单库的名字。" },
+      ],
+    });
+    await expect(createAgentEngine({ model }).execute(original)).resolves.toMatchObject({
+      status: "waiting_input",
+      text: expect.stringContaining("节点"),
+    });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("matches a quoted referent as a literal node name", async () => {
+    const model = modelFor(["edit_graph"]);
+    const engine = createAgentEngine({ model });
+    const input = "把「那个库」改名为主订单库";
+    const history = [{ role: "user" as const, content: "我在考虑调整订单库的名字。" }];
+    await expect(engine.execute(turn(input, { draftGraph: orderGraph, history })))
+      .resolves.toMatchObject({ status: "waiting_input" });
+
+    const graphWithLiteralName = {
+      ...orderGraph,
+      nodes: [draftGraph.nodes[0], orderStore, { ...userStore, label: "那个库" }],
+    };
+    const result = await engine.execute(turn(input, { draftGraph: graphWithLiteralName, history }));
+    expect(result.status === "succeeded" && result.graph).toEqual({
+      ...graphWithLiteralName,
+      nodes: [draftGraph.nodes[0], orderStore, { ...userStore, label: "主订单库" }],
+    });
+  });
+
+  it("requires a label confirmation when the old name on a specified node no longer matches", async () => {
+    const model = modelFor(["edit_graph"]);
+    const result = await createAgentEngine({ model }).execute(turn(
+      "只把当前图中节点 orders-db 的标签从归档库改为主订单库，其他节点和连线保持原样。",
+      { draftGraph: orderGraph },
+    ));
+    expect(result).toMatchObject({ status: "waiting_input", text: expect.stringContaining("当前名称为「订单库」") });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("does not send a hypothetical rename misclassified as an edit to the model writer", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "改图完成。", patch: unsafePatch });
+    await expect(createAgentEngine({ model }).execute(turn(
+      "如果把订单库改名为主订单库，会有什么影响？",
+      { draftGraph: orderGraph },
+    ))).resolves.toMatchObject({ status: "waiting_input" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("keeps a standalone request for an opinion about a rename read-only", async () => {
+    const model = modelFor(["general_chat"]);
+    const result = await createAgentEngine({ model }).execute(turn(
+      "请评价一下，把订单库改名为主订单库。",
+      { draftGraph: orderGraph },
+    ));
+    expect(result).toMatchObject({ status: "succeeded", graph: null });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["general_chat"]);
+  });
+
+  it("keeps ordinary graph edits available when the user asks to retain names", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "增加 Redis 缓存。", patch: cachePatch });
+    const result = await createAgentEngine({ model }).execute(turn(
+      "给应用 API 加 Redis 缓存，保留订单库，不要改名。",
+      { draftGraph: orderGraph },
+    ));
+    expect(result).toMatchObject({ status: "succeeded", graph: { nodes: [...orderGraph.nodes, { id: "cache" }] } });
+  });
+
+  it("requires evidence explicitly named for a rename even when the model omits lookup", async () => {
+    const model = modelFor(["edit_graph"]);
+    const searchKnowledge = vi.fn().mockResolvedValue([]);
+
+    await expect(createAgentEngine({ model, searchKnowledge }).execute(turn(
+      "根据《系统规范》，把订单库改名为主订单库。",
+      { draftGraph: orderGraph },
+    ))).rejects.toMatchObject({ code: "AGENT_KNOWLEDGE_REQUIRED" });
+    expect(searchKnowledge).toHaveBeenCalledWith(expect.objectContaining({ fileNames: ["系统规范"] }), undefined);
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("does not read a new label that contains a version name as a graph reference", async () => {
+    const model = modelFor(["edit_graph"]);
+    const engine = createAgentEngine({ model });
+    const original = turn("把订单库改名", { draftGraph: orderGraph });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a missing name clarification");
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "第一版订单库" },
+    })).resolves.toMatchObject({ status: "succeeded", graph: { nodes: [draftGraph.nodes[0], { ...orderStore, label: "第一版订单库" }, userStore] } });
+  });
+
+  it("rejects a structurally valid patch that removes adjacent graph data", () => {
+    const candidate = applyGraphPatch(orderGraph, {
+      ...unsafePatch,
+      upsertNodes: [{ ...orderStore, label: "主订单库" }],
+    });
+    expect(() => checkCanvasRenameScope(orderGraph, candidate, orderStore.id, "主订单库"))
+      .toThrow(expect.objectContaining({ code: "GRAPH_INVALID" }));
+  });
+
+  it("blocks a rename of a selected historical snapshot before edit dispatch", async () => {
+    const model = modelFor(["general_chat"]);
+    await expect(createAgentEngine({ model }).execute(
+      turn("把旧版 API 改名为订单 API", { referencedGraph }),
+    )).rejects.toMatchObject({ code: "AGENT_GRAPH_REFERENCE_READ_ONLY" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("repairs order and binds each explanation to the graph for its step", async () => {
+    const model = modelFor(["explain_graph", "edit_graph"]);
+    model.classify.mockResolvedValue({
+      intents: ["explain_graph", "edit_graph"],
+      rewrittenInput: "把用户库改名为备用库，再解释改后的图",
+      complexity: "complex",
+      question: null,
+      constraintUpdates: {},
+    });
+    model.plan.mockResolvedValueOnce(planFor(["edit_graph", "explain_graph"]));
+    const correctedPlan = planFor(["explain_graph", "edit_graph", "explain_graph"]);
+    correctedPlan.tasks[0].instruction = "解释旧图并提到将来的名称主订单库。";
+    model.plan.mockResolvedValueOnce(correctedPlan);
+    model.executeTask.mockImplementation(async ({ turn: context, task }) =>
+      task.intent === "edit_graph"
+        ? { text: "改图完成。", patch: unsafePatch }
+        : { text: `订单写入${context.draftGraph?.nodes[1]?.label}。` },
+    );
+    const steps: AgentTask["intent"][] = [];
+    const result = await createAgentEngine({ model }).execute(turn(
+      "先解释当前图的订单链路，再只把订单库改名为主订单库，最后解释新版。",
+      { draftGraph: orderGraph },
+    ), { onTaskExecuted: ({ intent }) => steps.push(intent) });
+
+    expect(steps).toEqual(["explain_graph", "edit_graph", "explain_graph"]);
+    expect(model.executeTask.mock.calls.map(([{ turn: context }]) => context.draftGraph)).toEqual([
+      orderGraph,
+      renamedGraph,
+    ]);
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.instruction)).toEqual([
+      "先解释当前图的订单链路",
+      "解释新版",
+    ]);
+    expect(result.status === "succeeded" && result.graph).toEqual(renamedGraph);
+    expect(result.text).toMatch(/^订单写入订单库。\n\n[\s\S]+\n\n订单写入主订单库。$/u);
+  });
+
+  it("keeps an explicit explanation when classification returns only an edit", async () => {
+    const model = modelFor(["edit_graph"], ["explain_graph", "edit_graph"]);
+    const steps: AgentTask["intent"][] = [];
+    const result = await createAgentEngine({ model }).execute(turn(
+      "先解释当前架构图的订单链路，再只把订单库改名为主订单库。",
+      { draftGraph: orderGraph },
+    ), { onTaskExecuted: ({ intent }) => steps.push(intent) });
+
+    expect(steps).toEqual(["explain_graph", "edit_graph"]);
+    expect(model.executeTask.mock.calls[0]?.[0].turn.draftGraph).toEqual(orderGraph);
+    expect(result.status === "succeeded" && result.graph).toEqual(renamedGraph);
+  });
+
+  it("rejects a plan that repeats the authorized rename as multiple write steps", async () => {
+    const model = modelFor(["explain_graph", "edit_graph"], ["explain_graph", "edit_graph", "edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "改图完成。", patch: unsafePatch });
+    await expect(createAgentEngine({ model }).execute(turn(
+      "先解释当前图的订单链路，再只把订单库改名为主订单库。",
+      { draftGraph: orderGraph },
+    ))).rejects.toMatchObject({ code: "AGENT_INVALID_PLAN" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("keeps a candidate generated earlier when the rename is already satisfied", async () => {
+    const model = modelFor(["generate_graph", "edit_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "已整理订单架构。", graph: orderGraph });
+    const result = await createAgentEngine({ model }).execute(turn(
+      "先生成订单系统架构图，再把订单库改名为订单库。",
+      { draftGraph: null, constraints: { projectGoal: "订单系统" } },
+    ));
+
+    expect(result.status === "succeeded" && result.graph).toEqual(orderGraph);
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["generate_graph"]);
+  });
+
+  it("discards a generated graph when the rename target is absent in that candidate", async () => {
+    const model = modelFor(["generate_graph", "edit_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "已整理订单架构。", graph: orderGraph });
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      "先生成订单系统架构图，再把归档库改名为主订单库。",
+      { draftGraph: null, constraints: { projectGoal: "订单系统" } },
+    ))).rejects.toMatchObject({ code: "GRAPH_INVALID", message: expect.stringContaining("归档库") });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["generate_graph"]);
   });
 });

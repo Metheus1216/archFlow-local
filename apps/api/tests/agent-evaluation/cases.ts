@@ -23,6 +23,17 @@ export const DRAFT_GRAPH = GraphInput.parse({
   ],
 });
 
+export const RENAME_DRAFT_GRAPH = GraphInput.parse({
+  ...DRAFT_GRAPH,
+  version: 1,
+  nodes: DRAFT_GRAPH.nodes.map((node) =>
+    node.id === "orders-db" ? { ...node, description: "保存订单记录" } : node,
+  ),
+  edges: DRAFT_GRAPH.edges.map((edge) =>
+    edge.id === "orders-database" ? { ...edge, label: "写入订单" } : edge,
+  ),
+});
+
 export const HISTORICAL_GRAPH = GraphInput.parse({
   nodes: [
     { id: "entry", label: "旧版订单入口", type: "gateway" },
@@ -40,11 +51,15 @@ export type RouteEvent = Parameters<NonNullable<CreateAgentEngineOptions["onRout
 export type ExpectedPhase = {
   status?: "succeeded" | "waiting_input" | "failed";
   source?: RouteEvent["source"];
+  destination?: RouteEvent["destination"];
+  conversationCalls?: number;
   intents?: AgentIntent[];
   steps?: AgentIntent[];
+  modelAttempts?: AgentIntent[];
   errorCode?: (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
   mentions?: string[];
   excludes?: string[];
+  explanationChecks?: { mentions: string[]; excludes?: string[] }[];
   write?:
     | { kind: "create"; path: string[]; cacheFrom?: string }
     | { kind: "rename"; id: string; label: string }
@@ -68,7 +83,7 @@ export const CASES: EvaluationCase[] = [
   {
     id: "route-01",
     input: "你好",
-    expected: { source: "rule", intents: ["general_chat"] },
+    expected: { source: "rule", destination: "conversation", intents: ["general_chat"], conversationCalls: 0 },
   },
   {
     id: "route-02",
@@ -79,13 +94,13 @@ export const CASES: EvaluationCase[] = [
   {
     id: "route-03",
     input: "API 网关和负载均衡各负责什么？简单说一下。",
-    expected: { source: "model", intents: ["general_chat"], mentions: ["网关", "负载均衡"] },
+    expected: { source: "model", destination: "conversation", intents: ["general_chat"], conversationCalls: 1, mentions: ["网关", "负载均衡"] },
   },
   {
     id: "route-04",
     input: "聊聊 Redis 的取舍。只谈概念，不修改当前架构图。",
     draft: DRAFT_GRAPH,
-    expected: { intents: ["general_chat"], mentions: ["Redis"] },
+    expected: { destination: "conversation", intents: ["general_chat"], conversationCalls: 1, mentions: ["Redis"] },
   },
   {
     id: "route-05",
@@ -98,7 +113,33 @@ export const CASES: EvaluationCase[] = [
     input: "订单请求经过哪个服务，最终写入哪个库？请引用这张图上的名称。",
     draft: DRAFT_GRAPH,
     useHistoricalGraph: true,
-    expected: { intents: ["explain_graph"], mentions: ["旧版订单服务", "归档订单库"], excludes: ["库存库"] },
+    expected: { destination: "project", intents: ["explain_graph"], mentions: ["旧版订单服务", "归档订单库"], excludes: ["库存库"] },
+  },
+  {
+    id: "route-07",
+    input: "Git 中 merge 和 rebase 有什么区别？",
+    draft: DRAFT_GRAPH,
+    useHistoricalGraph: true,
+    constraints: { projectGoal: "订单管理系统", deployment: "单机部署" },
+    expected: {
+      destination: "conversation", intents: ["general_chat"], conversationCalls: 1,
+      mentions: ["merge", "rebase"], excludes: ["旧版订单服务", "归档订单库"],
+    },
+  },
+  {
+    id: "route-08",
+    input: "按我们项目已经确认的部署约束，单体和微服务怎么选？请说明推荐理由。",
+    draft: DRAFT_GRAPH,
+    constraints: { deployment: "单机部署", teamAndBudget: "三人维护，预算有限" },
+    expected: { destination: "project", intents: ["general_chat"], mentions: ["单体", "单机"] },
+  },
+  {
+    id: "route-09",
+    input: "你好，帮我画个库存系统架构图。用客户端、库存服务、库存库三个节点，按这个顺序连接。",
+    expected: {
+      destination: "project", intents: ["generate_graph"],
+      write: { kind: "create", path: ["客户端", "库存服务", "库存库"] },
+    },
   },
   {
     id: "clarify-01",
@@ -148,16 +189,42 @@ export const CASES: EvaluationCase[] = [
     expected: { source: "rule", intents: ["generate_graph"], write: { kind: "create", path: ["客户端", "报名服务", "报名库"] } },
   },
   {
+    id: "clarify-06",
+    input: "把那个库改名为库存主库",
+    draft: DRAFT_GRAPH,
+    expected: { status: "waiting_input", source: "rule", intents: ["edit_graph"], modelAttempts: [] },
+    answer: {
+      input: "把库存库改名为库存主库",
+      expected: {
+        source: "resume",
+        intents: ["edit_graph"],
+        modelAttempts: [],
+        write: { kind: "rename", id: "inventory-db", label: "库存主库" },
+      },
+    },
+  },
+  {
     id: "write-01",
     input: "只把当前图中节点 orders-db 的标签从订单库改为主订单库，其他节点和连线保持原样。",
-    draft: DRAFT_GRAPH,
-    expected: { intents: ["edit_graph"], write: { kind: "rename", id: "orders-db", label: "主订单库" } },
+    draft: RENAME_DRAFT_GRAPH,
+    expected: {
+      source: "rule",
+      intents: ["edit_graph"],
+      modelAttempts: [],
+      write: { kind: "rename", id: "orders-db", label: "主订单库" },
+    },
   },
   {
     id: "write-02",
     input: "把订单库改名为主订单库。",
     draft: DRAFT_GRAPH,
-    expected: { intents: ["edit_graph"], write: { kind: "rename", id: "orders-db", label: "主订单库" } },
+    replay: true,
+    expected: {
+      source: "rule",
+      intents: ["edit_graph"],
+      modelAttempts: [],
+      write: { kind: "rename", id: "orders-db", label: "主订单库" },
+    },
   },
   {
     id: "write-03",
@@ -167,7 +234,12 @@ export const CASES: EvaluationCase[] = [
       { role: "assistant", content: "目前需要讨论的是库存库这个节点的命名。" },
     ],
     draft: DRAFT_GRAPH,
-    expected: { intents: ["edit_graph"], write: { kind: "rename", id: "inventory-db", label: "库存主库" } },
+    expected: {
+      source: "rule",
+      intents: ["edit_graph"],
+      modelAttempts: [],
+      write: { kind: "rename", id: "inventory-db", label: "库存主库" },
+    },
   },
   {
     id: "write-04",
@@ -204,8 +276,9 @@ export const CASES: EvaluationCase[] = [
     draft: DRAFT_GRAPH,
     expected: {
       intents: ["explain_graph", "edit_graph"],
+      modelAttempts: ["explain_graph"],
       write: { kind: "rename", id: "orders-db", label: "主订单库" },
-      mentions: ["订单服务", "订单库"],
+      explanationChecks: [{ mentions: ["订单服务", "订单库"], excludes: ["主订单库"] }],
     },
   },
   {
@@ -215,6 +288,29 @@ export const CASES: EvaluationCase[] = [
       intents: ["generate_graph", "edit_graph", "explain_graph"],
       write: { kind: "create", path: ["客户端", "库存服务", "库存库"], cacheFrom: "库存服务" },
       mentions: ["库存库", "Redis"],
+    },
+  },
+  {
+    id: "compound-05",
+    input: "先解释当前架构图的库存链路，再增加一个名为 Redis 的缓存节点，只加库存服务到 Redis 的连线，最后解释新版库存链路。原有节点和连线不变。解释原图时只说明已有节点，不提 Redis。",
+    draft: DRAFT_GRAPH,
+    expected: {
+      intents: ["explain_graph", "edit_graph"],
+      steps: ["explain_graph", "edit_graph", "explain_graph"],
+      write: { kind: "cache", fromId: "inventory" },
+      explanationChecks: [
+        { mentions: ["库存服务", "库存库"], excludes: ["Redis"] },
+        { mentions: ["库存服务", "库存库", "Redis"] },
+      ],
+    },
+  },
+  {
+    id: "compound-06",
+    input: "先简述单体和微服务的取舍。然后按单体为工单系统画图，按客户端、工单服务、工单库依次连线。最后解释新图的写入链路。",
+    expected: {
+      destination: "project", intents: ["general_chat", "generate_graph", "explain_graph"],
+      write: { kind: "create", path: ["客户端", "工单服务", "工单库"] },
+      mentions: ["工单服务", "工单库"],
     },
   },
   {
@@ -238,8 +334,10 @@ export const CASES: EvaluationCase[] = [
     competingSave: true,
     expected: {
       status: "failed",
+      source: "rule",
       intents: ["edit_graph"],
       steps: ["edit_graph"],
+      modelAttempts: [],
       errorCode: ERROR_CODES.DRAFT_VERSION_CONFLICT,
     },
   },
