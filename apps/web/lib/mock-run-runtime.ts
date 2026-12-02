@@ -243,13 +243,16 @@ const turnFor = (
   const referencedGraph = run.graphReferenceMessageId
     ? getReferencedGraph(conversation, run.graphReferenceMessageId)
     : undefined;
+  const messages = run.resume?.checkpoint.rename
+    ? conversation.messages.slice(0, conversation.messages.findIndex(({ id }) => id === run.userMessageId))
+    : conversation.messages;
   return {
     runId: run.id,
     conversationId: conversation.id,
     projectId: conversation.projectId,
     input: getRunMessage(conversation, run.userMessageId).content,
     attachments: run.attachments,
-    history: conversation.messages
+    history: messages
       .flatMap(({ id, role, content }) =>
         role === "system" || excluded.has(id) || !content
           ? []
@@ -369,7 +372,10 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
     startTitle: string,
   ) => {
     if (!driver.generateExtras) return;
-    const graph = result.graph ?? turn.referencedGraph?.graph ?? turn.draftGraph;
+    const graph =
+      result.destination === "conversation"
+        ? null
+        : result.graph ?? turn.referencedGraph?.graph ?? turn.draftGraph;
     let extras: AgentExtras = { title: null, suggestedQuestions: [] };
     try {
       extras = await driver.generateExtras(
@@ -532,6 +538,10 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
       if (writeError !== undefined) throw writeError;
       signal.throwIfAborted();
 
+      const isConversationReply =
+        result.status === "succeeded" && result.destination === "conversation";
+      const graph =
+        !isConversationReply && result.status === "succeeded" ? result.graph : null;
       const completedText = await changeRun(
         userId,
         readyRunId,
@@ -543,7 +553,7 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
             assistant.content = content;
             emit({ type: "text-delta", messageId: assistant.id, content, replace: true });
           };
-          if (result.status === "succeeded" && result.graph) {
+          if (graph) {
             let graphError: RunError | undefined;
             if (run.graphReferenceMessageId) {
               graphError = {
@@ -563,11 +573,11 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
               return null;
             }
           }
-          const content = result.status === "succeeded" && result.graph
+          const content = graph
             ? formatSavedCanvasReply(result.text, conversation.draftVersion + 1)
             : result.text;
           replaceText(content);
-          conversation.agentConstraints = result.constraints;
+          if (!isConversationReply) conversation.agentConstraints = result.constraints;
           updateConversationMessages(conversation, assistant);
           if (result.status === "waiting_input") {
             const { interrupt, card } = pauseRun(
@@ -587,18 +597,18 @@ export const createMockRunRuntime = (storage: Store, driver: MockRunDriver) => {
           };
           if (result.citations.length)
             emit({ type: "citation", sources: result.citations });
-          if (result.graph) {
-            assistant.graphSnapshot = result.graph;
+          if (graph) {
+            assistant.graphSnapshot = graph;
             delete assistant.draftGraphAtSend;
-            conversation.draftGraph = result.graph;
+            conversation.draftGraph = graph;
             if (conversation.draftLayout) {
-              const nodeIds = new Set(result.graph.nodes.map(({ id }) => id));
+              const nodeIds = new Set(graph.nodes.map(({ id }) => id));
               conversation.draftLayout = conversation.draftLayout.filter(
                 ({ nodeId }) => nodeIds.has(nodeId),
               );
             }
             conversation.draftVersion += 1;
-            emit({ type: "graph", graph: result.graph, replace: true });
+            emit({ type: "graph", graph, replace: true });
           }
           finishRun(run, assistant, emit, "succeeded");
           return content;

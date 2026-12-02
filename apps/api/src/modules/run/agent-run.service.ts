@@ -480,15 +480,16 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       const detached =
         error instanceof HttpException && error.getStatus() === 404;
       if (!detached) {
-        await this.database.dataSource.transaction(async (manager) => {
+        const failed = await this.database.dataSource.transaction(async (manager) => {
           await getOwnedConversation(manager, scopedOwner, scope);
           const run = await manager.findOneByOrFail(RunEntity, {
             uuid: scope.runId,
           });
-          if (this.ownsClaim(run, claim))
-            await this.finish(manager, run, "failed", { code, message });
+          if (!this.ownsClaim(run, claim)) return false;
+          await this.finish(manager, run, "failed", { code, message });
+          return true;
         });
-        this.logger.warn(`运行失败 runId=${scope.runId} code=${code}`);
+        if (failed) this.logger.warn(`运行失败 runId=${scope.runId} code=${code}`);
       }
     } finally {
       this.running.delete(scope.runId);
@@ -547,7 +548,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         assistant.id,
         ...(metadata.response ? [metadata.response.messageId] : []),
       ];
-      const history = await manager
+      const historyQuery = manager
         .getRepository(MessageEntity)
         .createQueryBuilder("message")
         .where("message.conversation_id = :conversationId", {
@@ -559,8 +560,10 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         )
         .orderBy("message.created_at", "DESC")
         .addOrderBy("message.id", "DESC")
-        .take(AGENT_HISTORY_LIMIT)
-        .getMany();
+        .take(AGENT_HISTORY_LIMIT);
+      if (metadata.checkpoint?.rename)
+        historyQuery.andWhere("message.id < :originalMessageId", { originalMessageId: user.id });
+      const history = await historyQuery.getMany();
 
       const draft = GraphInput.nullable().safeParse(
         conversation.currentDraftGraph,
@@ -636,10 +639,14 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       if (!this.ownsClaim(run, claim) || (await this.expire(manager, run)))
         return null;
 
-      const state = await manager.findOneBy(AgentStateEntity, {
-        conversationId: conversation.id,
-      });
-      if ((state?.version ?? 0) !== claim.stateVersion) {
+      const isConversationReply =
+        result.status === "succeeded" && result.destination === "conversation";
+      const state = isConversationReply
+        ? null
+        : await manager.findOneBy(AgentStateEntity, {
+            conversationId: conversation.id,
+          });
+      if (!isConversationReply && (state?.version ?? 0) !== claim.stateVersion) {
         await this.finish(manager, run, "failed", {
           code: ERROR_CODES.RUN_NOT_RESUMABLE,
           message: "会话约束已更新，请重新发送请求",
@@ -649,7 +656,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
 
       const now = new Date();
       const graph =
-        result.status === "succeeded" && result.graph
+        !isConversationReply && result.status === "succeeded" && result.graph
           ? GraphInput.parse(result.graph)
           : null;
       const savedDraftVersion = claim.turn.draftVersion + 1;
@@ -682,13 +689,15 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         });
       }
 
-      await manager.save(AgentStateEntity, {
-        id: state?.id,
-        conversationId: conversation.id,
-        currentStep: result.status,
-        version: claim.stateVersion + 1,
-        constraintsData: result.constraints,
-      });
+      if (!isConversationReply) {
+        await manager.save(AgentStateEntity, {
+          id: state?.id,
+          conversationId: conversation.id,
+          currentStep: result.status,
+          version: claim.stateVersion + 1,
+          constraintsData: result.constraints,
+        });
+      }
 
       const { assistant } = await getRunMessages(manager, run);
       const messageMetadata = MessageMetadata.parse(assistant.metadata ?? {});

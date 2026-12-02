@@ -5,6 +5,8 @@ import {
   GRAPH_REFERENCE_READ_ONLY_MESSAGE,
   isCurrentGraphRequest,
   isHistoricalGraphRequest,
+  isSelectedGraphRequest,
+  readStandaloneReply,
 } from "@arch-flow/agent";
 import {
   AGENT_CLARIFICATION_LIMIT,
@@ -32,6 +34,7 @@ const READ_ONLY =
   /(?:只|仅)(?:想|需要)?(?:解释|说明)|(?:不要|不用|无需|请勿|别)(?:再|去)?(?:修改|改动|编辑|添加|增加|加上?|调整|接入)(?:当前)?(?:架构图|画布|缓存)|\b(?:do not|don't)\s+(?:edit|modify|change|add)\b/iu;
 const CREATE_GRAPH =
   /^(?:(?:请\s*)?(?:帮我\s*)?(?:(?:给|为).+?)?(?:生成|画|绘制|设计|规划)|(?:please\s+)?(?:draw|generate|design)\b)/iu;
+const DRAW_SYSTEM = /^(?:请\s*)?(?:帮我\s*)?(?:画|绘制)\s*(?:一?[个张幅]\s*)?(?<subject>[^，。！？；,.!?;]+系统)$/u;
 const NAMED_GRAPH_REQUEST =
   /^(?:请\s*)?(?:帮我\s*)?(?:给|为)(?<target>.+?)(?:生成|画|绘制|设计|规划)\s*(?:一?[个张份幅]\s*)?(?:架构|系统图|流程图|图)/u;
 const GRAPH_TITLE = /(?:架构图|系统图|画布|草稿|(?<!截)图|版本?|^v\d+)$/iu;
@@ -63,6 +66,8 @@ const OPTIONS: CardOption[] = ["订单服务", "库存服务", "知识库问答"
 
 const pickSubject = (input: string) => {
   if (GENERIC_SUBJECT.test(input)) return undefined;
+  const system = DRAW_SYSTEM.exec(input)?.groups?.subject;
+  if (system) return system.trim().slice(0, 22);
   const named = NAMED_GRAPH_REQUEST.exec(input)?.groups?.target?.trim();
   if (named) return named.slice(0, 22);
   const common = DOMAINS.find((domain) => input.includes(domain));
@@ -195,7 +200,26 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
   ): Promise<AgentTurnResult> => {
     const { input, draftGraph, referencedGraph, constraints, attachments } = turn;
     const answer = resume?.answer ?? "";
-    const request = input.trim();
+    const standaloneReply = resume ? undefined : readStandaloneReply(input);
+    if (standaloneReply) {
+      onStage("thinking");
+      await wait(CHUNK_DELAY_MS, undefined, { signal });
+      await onTextDelta(standaloneReply);
+      await wait(CHUNK_DELAY_MS, undefined, { signal });
+      onStage("finalizing");
+      return {
+        status: "succeeded",
+        text: standaloneReply,
+        constraints,
+        citations: [],
+        graph: null,
+        destination: "conversation",
+      };
+    }
+    const request = input.trim().replace(
+      /^(?:你好呀|你好|您好|hi|hello|hey)\s*[，,。.!?！？；;]\s*/iu,
+      "",
+    );
     const parsedKnowledge = parseMockKnowledgeRequest(request, attachments);
     const title = parsedKnowledge?.names.length === 1 ? parsedKnowledge.names[0] : undefined;
     const graphTitle = title && !parsedKnowledge?.directed && GRAPH_TITLE.test(title) &&
@@ -214,13 +238,24 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
       cacheAddition !== null ||
       (!readOnly && Boolean(specification || knowledge) && POLICY_EDIT.test(command));
     const createRequested =
-      !readOnly && GRAPH_REQUEST.test(command) && CREATE_GRAPH.test(command);
+      !readOnly && CREATE_GRAPH.test(command) &&
+      (GRAPH_REQUEST.test(command) || DRAW_SYSTEM.test(command));
     const resumeGeneration =
       resume?.checkpoint.decision.intents.includes("generate_graph");
-    const explain = Boolean(referencedGraph) || GRAPH_READ.test(command);
+    const needsHistoricalGraph =
+      resume?.checkpoint.question === GRAPH_REFERENCE_QUESTION ||
+      isHistoricalGraphRequest(instruction) ||
+      isHistoricalGraphRequest(answer);
+    const selectedGraph = referencedGraph && (
+      needsHistoricalGraph ||
+      isSelectedGraphRequest(instruction) ||
+      isSelectedGraphRequest(answer)
+    ) ? referencedGraph.graph : undefined;
+    const explain = selectedGraph || (!referencedGraph && GRAPH_READ.test(command));
     const generate =
       !editRequested && !explain && (createRequested || resumeGeneration);
-    const subject = generate ? pickSubject(answer || input) : undefined;
+    const clarificationAnswer = answer && !readStandaloneReply(answer) ? answer : "";
+    const subject = generate ? pickSubject(clarificationAnswer || request) : undefined;
     onStage("thinking");
     await wait(CHUNK_DELAY_MS, undefined, { signal });
 
@@ -256,11 +291,7 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
       };
     };
 
-    const historical =
-      resume?.checkpoint.question === GRAPH_REFERENCE_QUESTION ||
-      isHistoricalGraphRequest(instruction) ||
-      isHistoricalGraphRequest(answer);
-    if (!referencedGraph && historical) {
+    if (!referencedGraph && needsHistoricalGraph) {
       return clarify(GRAPH_REFERENCE_QUESTION, "explain_graph");
     }
     if (
@@ -279,7 +310,8 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
 
     const usesKnowledge = Boolean(knowledge || specification);
     const knowledgeWrite = usesKnowledge && (editRequested || generate);
-    const knowledgeRead = Boolean(knowledge) && !referencedGraph;
+    const knowledgeRead = Boolean(knowledge) && !selectedGraph;
+    const unrelatedToSelectedGraph = Boolean(referencedGraph && !selectedGraph && !knowledgeRead);
     let evidence: Awaited<ReturnType<MockKnowledgeSearch>> | undefined;
     if (knowledgeWrite || knowledgeRead) {
       onStage("searching_knowledge");
@@ -300,7 +332,7 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
 
     let graph: GraphInput | null = null;
     let parts: string[];
-    const graphForAnswer = referencedGraph?.graph ?? draftGraph;
+    const graphForAnswer = selectedGraph ?? draftGraph;
     const citations = knowledgeRead ? evidence?.citations ?? [] : [];
     if (knowledgeRead) {
       parts = citations.length
@@ -325,8 +357,10 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
     } else if (explain && graphForAnswer) {
       parts = describeGraph(
         graphForAnswer,
-        referencedGraph ? "所选历史图" : "当前画布",
+        selectedGraph ? "所选历史图" : "当前画布",
       );
+    } else if (unrelatedToSelectedGraph) {
+      parts = ["本地演示可以生成示例架构图、给查询链路加缓存，也可以解释所选架构图。"];
     } else if (!graphForAnswer?.nodes.length) {
       parts = ["当前画布还是空的。你可以告诉我想设计哪个系统，例如「为订单服务生成架构图」。"];
     } else {
@@ -352,6 +386,7 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
           : constraints,
       citations,
       graph,
+      ...(unrelatedToSelectedGraph ? { destination: "conversation" } : {}),
     };
   },
   generateExtras: async ({ userInput, includeTitle }, _signal, hasGraph) => ({
