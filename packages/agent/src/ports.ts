@@ -1,6 +1,8 @@
 import type {
   AgentCheckpoint,
+  AgentConversationInput,
   AgentDecision,
+  AgentDestination,
   AgentExtrasInput,
   AgentKnowledgeQuery,
   AgentTask,
@@ -17,8 +19,19 @@ export type AgentModel = {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   plan: (
-    input: { turn: AgentTurn; decision: AgentDecision },
+    input: {
+      turn: AgentTurn;
+      decision: AgentDecision;
+      clarificationAnswer?: string;
+      graphExplanationOrder: { beforeFirstWrite: boolean; afterLastWrite: boolean };
+      repairReason?: "explain_initial" | "explain_candidate" | "create_first";
+    },
     signal?: AbortSignal,
+  ) => Promise<unknown>;
+  executeConversation: (
+    input: AgentConversationInput,
+    signal?: AbortSignal,
+    onTextDelta?: (delta: string) => void | Promise<void>,
   ) => Promise<unknown>;
   executeTask: (
     input: {
@@ -51,6 +64,7 @@ export type CreateAgentEngineOptions = {
   ) => Promise<Citation[]>;
   onRoute?: (event: {
     source: "rule" | "semantic" | "model" | "resume";
+    destination: AgentDestination;
     strategy: "direct" | "planned" | "clarify";
     intents: AgentDecision["intents"];
   }) => void;
@@ -61,6 +75,7 @@ export type AgentExecutionOptions = {
   signal?: AbortSignal;
   deadlineAt?: number;
   onStage?: (stage: RunStage) => void;
+  onTaskExecuted?: (step: Pick<AgentTask, "intent">) => void;
   onTextDelta?: (delta: string, replace?: true) => void | Promise<void>;
 };
 

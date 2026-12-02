@@ -1,36 +1,48 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   AGENT_CLARIFICATION_LIMIT,
   AgentExtras,
   AgentExtrasInput,
   AgentKnowledgeQuery,
-  AgentPlan,
   AgentResume,
-  AgentTaskResult,
   AgentTurn,
   Citation,
   ERROR_CODES,
+  type AgentCheckpoint,
   type AgentConstraintKey,
   type AgentDecision,
+  type AgentRenameRequest,
   type AgentTask,
   type AgentTurnResult,
   type Graph,
 } from "@arch-flow/shared";
 import { z } from "zod";
-import { omitCanvasSaveStatus } from "./canvas-reply.js";
+import { locateCanvasRename, readCanvas } from "./canvas-read.js";
+import { answerConversation } from "./conversation-agent.js";
 import {
   GRAPH_REFERENCE_QUESTION,
   GRAPH_REFERENCE_READ_ONLY_MESSAGE,
   isCurrentGraphRequest,
   isHistoricalGraphRequest,
+  isSelectedGraphRequest,
 } from "./graph-reference.js";
 import { parseKnowledgeRequest } from "./knowledge-request.js";
+import { executeProjectTask } from "./project-tasks.js";
 import {
   AgentExecutionError,
   type AgentExecutionOptions,
   type CreateAgentEngineOptions,
 } from "./ports.js";
+import {
+  cancelsRename,
+  needsRenameConfirmation,
+  parseRenameLabel,
+  parseRenameRequest,
+  parseRenameTarget,
+} from "./rename-request.js";
 import { createIntentRouter, parseAgentDecision } from "./router.js";
-import { applyGraphPatch, mergeConstraints, validateGraph } from "./state.js";
+import { mergeConstraints } from "./state.js";
+import { planTasks, usesCanvas, writesCanvas } from "./task-plan.js";
 
 const NO_EVIDENCE =
   "当前项目没有检索到可引用的资料。你可以上传并解析相关文档后再试。";
@@ -49,15 +61,6 @@ const CONSTRAINT_LABELS: Record<AgentConstraintKey, string> = {
   requirements: "项目需求",
 };
 
-const usesCanvas = (intent: AgentTask["intent"]) =>
-  intent === "edit_graph" || intent === "explain_graph";
-
-const writesCanvas = (intent: AgentTask["intent"]) =>
-  intent === "edit_graph" || intent === "generate_graph";
-
-const activeGraph = (turn: AgentTurn) =>
-  turn.referencedGraph?.graph ?? turn.draftGraph;
-
 const getExplicitGraphEvidenceQuery = (input: string): string | undefined => {
   for (const prefix of input.matchAll(EVIDENCE_BASIS_PREFIX)) {
     const sourceAndWrite = SOURCE_AND_GRAPH_WRITE.exec(
@@ -67,22 +70,6 @@ const getExplicitGraphEvidenceQuery = (input: string): string | undefined => {
   }
   return undefined;
 };
-
-const needsCandidateExplanation = (input: string): boolean =>
-  /(?:修改|改图|调整|更新|添加|加上|删除|替换|生成)[^。？！]{0,80}(?:然后|再|接着|随后|最后)\s*(?:解释|说明|讲解|讲讲|说说)|(?:解释|说明|讲解)[^，。；]{0,18}(?:改[完好后]|修改后|更新后|生成后)|\b(?:then explain|explain (?:the )?(?:updated|modified|new))\b/iu.test(
-    input,
-  ) ||
-  /(?:并|再|然后|接着|随后|最后|[，,])\s*(?:解释|说明|讲解|讲讲|说说)[^，,。；;？！?!\n]{0,12}新(?:版|方案|架构|流程|画布|图)/u.test(
-    input,
-  );
-
-const asksToExplainInitialGraph = (input: string): boolean =>
-  /(?:先|首先)\s*(?:解释|说明|讲解|讲讲|说说)(?:一下)?\s*(?:当前|现有|原有|修改前)[^，,。；;？！?!\n]{0,12}(?:架构|画布|图|方案|流程)/u.test(
-    input,
-  ) ||
-  /\bfirst\s+(?:explain|describe)\s+(?:the\s+)?(?:current|existing|original)\b/iu.test(
-    input,
-  );
 
 const isTaskTimeout = (error: unknown): boolean =>
   (error instanceof AgentExecutionError &&
@@ -109,7 +96,7 @@ const clarify = (
     return "这张架构图要描述什么项目？请告诉我它的目标或主要功能。";
   }
   if (
-    !activeGraph(turn)?.nodes.length &&
+    !readCanvas(turn)?.nodes.length &&
     decision.intents.some(usesCanvas) &&
     !decision.intents.includes("generate_graph")
   ) {
@@ -118,89 +105,52 @@ const clarify = (
   return null;
 };
 
-const validatePlan = (
-  output: unknown,
-  turn: AgentTurn,
-  decision: AgentDecision,
-  latestInput: string,
-): AgentTask[] => {
-  const error = new AgentExecutionError(
-    "AGENT_INVALID_PLAN",
-    "暂时无法安排这个任务，请补充目标或尝试拆分请求。",
-  );
-  const plan = AgentPlan.safeParse(output);
-  if (!plan.success) throw error;
-
-  const requested = new Set(decision.intents);
-  const covered = new Set<AgentTask["intent"]>();
-  const combinesWriteAndExplanation =
-    decision.intents.some(writesCanvas) && requested.has("explain_graph");
-  const explainCandidate =
-    combinesWriteAndExplanation &&
-    [turn.input, latestInput, decision.rewrittenInput].some(
-      needsCandidateExplanation,
-    );
-  const explainInitial =
-    combinesWriteAndExplanation &&
-    [turn.input, latestInput].some(asksToExplainInitialGraph);
-  let hasGraph = Boolean(activeGraph(turn)?.nodes.length);
-  let hasGeneration = false;
-  let hasGraphWrite = false;
-  let explainedInitial = false;
-  let explainedAfterLastWrite = false;
-
-  for (const { intent } of plan.data.tasks) {
-    if (intent !== "query_knowledge" && !requested.has(intent)) throw error;
-    if (usesCanvas(intent) && !hasGraph) throw error;
-    if (intent === "generate_graph") {
-      if (hasGeneration || covered.has("edit_graph")) throw error;
-      hasGraph = true;
-      hasGeneration = true;
-    }
-    if (writesCanvas(intent)) {
-      hasGraphWrite = true;
-      explainedAfterLastWrite = false;
-    }
-    if (intent === "explain_graph") {
-      if (hasGraphWrite) {
-        explainedAfterLastWrite = true;
-      } else {
-        if (explainCandidate && !explainInitial) throw error;
-        explainedInitial = true;
-      }
-    }
-    covered.add(intent);
+const resumeRename = (
+  { request, answerKind }: NonNullable<AgentCheckpoint["rename"]>,
+  answer: string,
+): AgentRenameRequest => {
+  const explicit = parseRenameRequest(answer);
+  if (explicit) return explicit.standalone ? explicit.request : {};
+  if (answerKind === "target") {
+    const { target, byId } = parseRenameTarget(answer);
+    return { ...request, target, byId };
   }
-  if (explainInitial && !explainedInitial) throw error;
-  if (explainCandidate && !explainedAfterLastWrite) throw error;
-  if (decision.intents.some((intent) => !covered.has(intent))) throw error;
-  return plan.data.tasks;
+  if (answerKind === "name") return { ...request, newLabel: parseRenameLabel(answer) };
+  return {};
 };
 
-const taskGraph = (
-  intent: AgentTask["intent"],
-  output: AgentTaskResult,
-  current: Graph | null,
-) => {
-  if (
-    intent === "generate_graph" &&
-    output.graph?.nodes.length &&
-    !output.patch
-  )
-    return validateGraph(output.graph);
-  if (intent === "edit_graph" && current && output.patch && !output.graph)
-    return applyGraphPatch(current, output.patch);
-  if (
-    intent !== "generate_graph" &&
-    intent !== "edit_graph" &&
-    !output.graph &&
-    !output.patch
-  )
-    return null;
-  throw new AgentExecutionError(
-    "GRAPH_INVALID",
-    "模型返回了不符合任务要求的图，草稿未更新。",
-  );
+const graphReferenceInput = (input: string, rename: ReturnType<typeof parseRenameRequest>) => {
+  if (!rename?.standalone) return input;
+  const { target, byId } = rename.request;
+  return byId === undefined ? target ?? "" : "";
+};
+
+const invalidRenamePlan = () => new AgentExecutionError(
+  ERROR_CODES.AGENT_INVALID_PLAN,
+  "无法按本轮指定的步骤改名，草稿未更新。请分开提出解释和改名要求。",
+);
+
+const bindRenameTasks = (tasks: AgentTask[], request: ReturnType<typeof parseRenameRequest>) => {
+  const writes = tasks.filter(({ intent }) => writesCanvas(intent));
+  const expected = request?.allowsGenerationBefore ? ["generate_graph", "edit_graph"] : ["edit_graph"];
+  if (!isDeepStrictEqual(writes.map(({ intent }) => intent), expected)) throw invalidRenamePlan();
+
+  const explanations = request?.explanationInstructions;
+  if (!explanations) return tasks;
+  const firstWriteIndex = tasks.findIndex(({ intent }) => writesCanvas(intent));
+  const renameIndex = tasks.findIndex(({ intent }) => intent === "edit_graph");
+  const used = new Set<keyof typeof explanations>();
+  const bound = tasks.map((task, index) => {
+    if (task.intent !== "explain_graph") return task;
+    const phase = index < firstWriteIndex ? "before" : index < renameIndex ? "between" : "after";
+    const clauses = explanations[phase];
+    if (!clauses.length || used.has(phase)) throw invalidRenamePlan();
+    used.add(phase);
+    return { ...task, instruction: clauses.join("，") };
+  });
+  if (used.size !== Object.values(explanations).filter((clauses) => clauses.length > 0).length)
+    throw invalidRenamePlan();
+  return bound;
 };
 
 export const createAgentEngine = (options: CreateAgentEngineOptions) => {
@@ -214,6 +164,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       signal,
       deadlineAt,
       onStage,
+      onTaskExecuted,
       onTextDelta,
     }: AgentExecutionOptions = {},
   ): Promise<AgentTurnResult> => {
@@ -224,20 +175,34 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
 
     const chosenReference = turn.referencedGraph;
     const latestInput = continuation?.answer ?? turn.input;
+    const originalRename = parseRenameRequest(turn.input);
+    const clarifiedRename = continuation ? parseRenameRequest(latestInput) : null;
+    const requestedRename = originalRename ?? (clarifiedRename?.standalone ? clarifiedRename : null);
+    const pendingRename = continuation?.checkpoint.rename;
+    const hasExplicitRename = requestedRename?.standalone ||
+      requestedRename?.allowsGenerationBefore || Boolean(requestedRename?.explanationOrder);
+    const cancelingRename = Boolean(continuation && (pendingRename || originalRename) && cancelsRename(latestInput));
+    let rename = cancelingRename ? undefined : pendingRename?.request ?? requestedRename?.request;
+    if (!cancelingRename && pendingRename?.answerKind)
+      rename = resumeRename(pendingRename, latestInput);
     if (
       chosenReference &&
-      (isCurrentGraphRequest(turn.input) || isCurrentGraphRequest(latestInput))
+      (rename || isCurrentGraphRequest(turn.input) || isCurrentGraphRequest(latestInput))
     )
       throw new AgentExecutionError(
         ERROR_CODES.AGENT_GRAPH_REFERENCE_READ_ONLY,
         GRAPH_REFERENCE_READ_ONLY_MESSAGE,
       );
 
+    const originalReferenceInput = graphReferenceInput(turn.input, originalRename);
+    const answerReferenceInput = pendingRename?.answerKind === "name" && !clarifiedRename
+      ? ""
+      : graphReferenceInput(latestInput, clarifiedRename);
     const needsReference =
       !chosenReference &&
-      (continuation?.checkpoint.question === GRAPH_REFERENCE_QUESTION ||
-        isHistoricalGraphRequest(turn.input) ||
-        isHistoricalGraphRequest(latestInput));
+      ((!cancelingRename && (continuation?.checkpoint.question === GRAPH_REFERENCE_QUESTION ||
+        isHistoricalGraphRequest(originalReferenceInput))) ||
+        (continuation && isHistoricalGraphRequest(answerReferenceInput)));
     let source: Awaited<ReturnType<typeof route>>["source"] | "resume";
     let decision: AgentDecision;
     let confirmedKey: AgentConstraintKey | undefined;
@@ -250,6 +215,9 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         question: GRAPH_REFERENCE_QUESTION,
         constraintUpdates: {},
       };
+    } else if (continuation && pendingRename?.answerKind && !cancelingRename) {
+      source = "resume";
+      decision = { ...continuation.checkpoint.decision, question: null };
     } else if (continuation) {
       source = "resume";
       const { checkpoint } = continuation;
@@ -277,34 +245,88 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
           constraintUpdates[key] = pending;
         decision = { ...decision, constraintUpdates };
       }
+    } else if (requestedRename?.standalone) {
+      source = "rule";
+      decision = {
+        intents: ["edit_graph"],
+        rewrittenInput: turn.input,
+        complexity: "simple",
+        question: null,
+        constraintUpdates: {},
+      };
     } else {
-      ({ source, decision } = await route(turn, signal));
+      const routed = await route(turn, signal);
+      ({ source, decision } = routed);
+      signal?.throwIfAborted();
+      if (!hasExplicitRename && decision.destination === "conversation") {
+        onRoute?.({ source, destination: "conversation", strategy: "direct", intents: decision.intents });
+        const text = await answerConversation(
+          model,
+          { input: turn.input, history: turn.history },
+          { signal, onTextDelta },
+          routed.standaloneReply,
+        );
+        onStage?.("finalizing");
+        return {
+          status: "succeeded",
+          destination: "conversation",
+          text,
+          constraints: turn.constraints,
+          citations: [],
+          graph: null,
+        };
+      }
     }
     signal?.throwIfAborted();
+    decision = { ...decision, destination: "project" };
 
+    if (cancelingRename) {
+      const reads = decision.intents.filter((intent) => !writesCanvas(intent));
+      if (!reads.length && !needsReference) {
+        return { status: "succeeded", text: "这轮改名已取消。", constraints: turn.constraints, citations: [], graph: null };
+      }
+      decision = { ...decision, intents: reads };
+    }
+    if (!hasExplicitRename && !pendingRename && !decision.intents.includes("edit_graph"))
+      rename = undefined;
+    if (!cancelingRename && !needsReference && !rename && decision.intents.some(writesCanvas) &&
+      [turn.input, latestInput].some(needsRenameConfirmation))
+      rename = {};
+
+    const useSelectedGraph = chosenReference && (
+      decision.intents.includes("explain_graph") ||
+      isSelectedGraphRequest(originalReferenceInput) ||
+      continuation?.checkpoint.question === GRAPH_REFERENCE_QUESTION ||
+      (continuation && isSelectedGraphRequest(answerReferenceInput))
+    );
     if (chosenReference) {
-      if (decision.intents.some(writesCanvas))
+      if (rename || decision.intents.some(writesCanvas))
         throw new AgentExecutionError(
           ERROR_CODES.AGENT_GRAPH_REFERENCE_READ_ONLY,
           GRAPH_REFERENCE_READ_ONLY_MESSAGE,
         );
-      const bindToReference = (intents: AgentDecision["intents"]) => [
-        ...new Set(
-          intents.map((intent) =>
-            intent === "general_chat" ? "explain_graph" : intent,
-          ),
-        ),
-      ];
+      if (useSelectedGraph && !decision.intents.includes("explain_graph")) {
+        const bindToReference = (intents: AgentDecision["intents"]) =>
+          intents.map((intent) => intent === "general_chat" ? "explain_graph" : intent);
+        decision = {
+          ...decision,
+          intents: bindToReference(decision.intents),
+          knowledgeDependentIntents: decision.knowledgeDependentIntents &&
+            [...new Set(bindToReference(decision.knowledgeDependentIntents))],
+        };
+      }
+      if (decision.question === GRAPH_REFERENCE_QUESTION)
+        decision = { ...decision, question: null };
+    }
+
+    const generatesBeforeRename = requestedRename?.allowsGenerationBefore === true;
+    const renameExplanationOrder = rename && requestedRename?.explanationOrder;
+    if (rename && !needsReference) {
+      const reads = decision.intents.filter((intent) => !writesCanvas(intent));
+      if (renameExplanationOrder && !reads.includes("explain_graph")) reads.push("explain_graph");
       decision = {
         ...decision,
-        intents: bindToReference(decision.intents),
-        question:
-          decision.question === GRAPH_REFERENCE_QUESTION
-            ? null
-            : decision.question,
-        knowledgeDependentIntents:
-          decision.knowledgeDependentIntents &&
-          bindToReference(decision.knowledgeDependentIntents),
+        intents: [...reads, ...(generatesBeforeRename ? ["generate_graph" as const] : []), "edit_graph"],
       };
     }
 
@@ -313,13 +335,20 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       decision.constraintUpdates,
       confirmedKey,
     );
-    const context = { ...turn, constraints };
+    const context = {
+      ...turn,
+      constraints,
+      referencedGraph: useSelectedGraph ? chosenReference : undefined,
+    };
     const question = needsReference
       ? GRAPH_REFERENCE_QUESTION
       : clarify(context, decision, conflictKey);
 
-    if (question) {
-      onRoute?.({ source, strategy: "clarify", intents: decision.intents });
+    const requestInput = (
+      question: string,
+      answerKind?: NonNullable<AgentCheckpoint["rename"]>["answerKind"],
+    ): AgentTurnResult => {
+      onRoute?.({ source, destination: "project", strategy: "clarify", intents: decision.intents });
       const attempts = (continuation?.checkpoint.attempts ?? 0) + 1;
       if (attempts > AGENT_CLARIFICATION_LIMIT) {
         return {
@@ -332,10 +361,19 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       }
       return {
         status: "waiting_input",
-        checkpoint: { decision, question, attempts, conflictKey },
+        checkpoint: {
+          decision, question, attempts, conflictKey,
+          ...(rename ? { rename: { request: rename, answerKind } } : {}),
+        },
         constraints,
         text: question,
       };
+    };
+    if (question) return requestInput(question);
+    if (rename) {
+      const initialGraph = generatesBeforeRename ? undefined : readCanvas(context);
+      const binding = locateCanvasRename(rename, context.history, initialGraph);
+      if (binding.status === "waiting_input") return requestInput(binding.question, binding.answerKind);
     }
 
     const [singleIntent] = decision.intents;
@@ -345,10 +383,11 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       decision.complexity === "simple";
     onRoute?.({
       source,
+      destination: "project",
       strategy: direct ? "direct" : "planned",
       intents: decision.intents,
     });
-    const tasks: AgentTask[] = direct
+    const proposedTasks: AgentTask[] = direct
       ? [
           {
             intent: singleIntent,
@@ -356,17 +395,22 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
             requiresKnowledge: singleIntent === "query_knowledge",
           },
         ]
-      : validatePlan(
-          await model.plan({ turn: context, decision }, signal),
-          context,
-          decision,
-          latestInput,
-        );
+      : await planTasks(model, context, decision, {
+          clarificationAnswer: continuation?.answer,
+          explicitExplanationOrder: renameExplanationOrder,
+          signal,
+          deadlineAt,
+        });
+    const tasks = rename ? bindRenameTasks(proposedTasks, requestedRename) : proposedTasks;
 
+    const originalSource = parseKnowledgeRequest(turn.input);
+    const latestSource = continuation ? parseKnowledgeRequest(continuation.answer) : null;
+    const requestedSource = latestSource ?? originalSource;
     const explicitGraphEvidenceQuery =
       (continuation && getExplicitGraphEvidenceQuery(continuation.answer)) ??
-      getExplicitGraphEvidenceQuery(turn.input);
-    const requestedSource = parseKnowledgeRequest(latestInput) ?? parseKnowledgeRequest(turn.input);
+      getExplicitGraphEvidenceQuery(turn.input) ??
+      (rename && latestSource?.directed && parseRenameRequest(latestSource.instruction) ? latestInput : undefined) ??
+      (rename && originalSource?.directed && parseRenameRequest(originalSource.instruction) ? turn.input : undefined);
     let graph: Graph | null = null;
     let workingGraph = context.draftGraph;
     let explanationRetried = false;
@@ -439,11 +483,12 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         }
         const message = unavailableReason ?? NO_EVIDENCE;
         if (!priorResults.includes(message)) await appendResult(message);
+        onTaskExecuted?.({ intent: task.intent });
         continue;
       }
 
       const taskTurn = { ...context, draftGraph: workingGraph };
-      if (usesCanvas(task.intent) && !activeGraph(taskTurn)?.nodes.length)
+      if (usesCanvas(task.intent) && !readCanvas(taskTurn)?.nodes.length)
         throw new AgentExecutionError(
           ERROR_CODES.GRAPH_INVALID,
           "本轮没有可供解释的有效架构图，草稿未更新。请检查节点后重试。",
@@ -479,32 +524,11 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
                 }
               }
             : undefined;
-        const output = AgentTaskResult.safeParse(
-          await model.executeTask(
-            {
-              turn: taskTurn,
-              decision,
-              task,
-              evidence,
-              priorResults: [...priorResults],
-            },
-            signal,
-            emit,
-          ),
+        return executeProjectTask(
+          model,
+          { turn: taskTurn, decision, task, evidence, priorResults: [...priorResults] },
+          { rename, signal, onTextDelta: emit },
         );
-        signal?.throwIfAborted();
-        if (!output.success)
-          throw new AgentExecutionError(
-            "AGENT_INVALID_RESULT",
-            "模型返回的任务结果无法读取。",
-          );
-        const description = writesGraph
-          ? omitCanvasSaveStatus(output.data.text) || "架构方案已整理。"
-          : output.data.text;
-        return {
-          text: description,
-          nextGraph: taskGraph(task.intent, output.data, workingGraph),
-        };
       };
 
       let result: Awaited<ReturnType<typeof performTask>>;
@@ -516,6 +540,8 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
           signal?.throwIfAborted();
           if (sinkFailed) throw error;
           if (explanationPending) {
+            if (rename && task.intent === "edit_graph" && error instanceof AgentExecutionError)
+              throw new AgentExecutionError(error.code, `${error.message}${EXPLANATION_PENDING}`, { cause: error });
             const code =
               error instanceof AgentExecutionError
                 ? error.code
@@ -552,6 +578,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
           citation,
         );
       await appendResult(text, published);
+      onTaskExecuted?.({ intent: task.intent });
     }
 
     signal?.throwIfAborted();
@@ -561,7 +588,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       text: priorResults.join("\n\n"),
       constraints,
       citations: [...citations.values()],
-      graph,
+      graph: rename && isDeepStrictEqual(graph, context.draftGraph) ? null : graph,
     };
   };
 

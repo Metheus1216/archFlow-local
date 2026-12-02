@@ -31,6 +31,12 @@ const GRAPH_AFTER_VERSION =
 const STANDALONE_VERSION_QUERY =
   /^\s*(?:(?:请|帮我)?(?:解释|说明|解读|看看|查看|讲讲)(?:一下)?|(?:please\s+)?(?:explain|review|show|describe))?\s*$/iu;
 
+const NEGATED_GRAPH_WRITE =
+  /(?:不需要|不要|不用|无需|不必|请勿|别|不)\s*(?:再|去|对|把|将)?\s*(?:修改|改动|编辑|添加|增加|接入|删除|替换|生成|重画|改图)[^，,。.!?！？；;\n]{0,32}(?:架构图|系统图|流程图|画布|草稿|图(?![片标表像]))/gu;
+
+export const omitNegatedGraphWrites = (input: string): string =>
+  input.replace(NEGATED_GRAPH_WRITE, "");
+
 export const isHistoricalGraphRequest = (input: string): boolean => {
   const text = input.normalize("NFKC");
   if (
@@ -61,7 +67,7 @@ export const isHistoricalGraphRequest = (input: string): boolean => {
 };
 
 export const isCurrentGraphRequest = (input: string): boolean => {
-  const text = input.normalize("NFKC");
+  const text = omitNegatedGraphWrites(input.normalize("NFKC"));
   return (
     /(?:当前|现在|目前)(?:的|这[张幅个])?(?:架构图|系统图|画布|草稿|图)|\b(?:current|live)\s+(?:(?:architecture|working)\s+)?(?:diagram|graph|canvas|draft)\b/iu.test(
       text,
@@ -70,5 +76,14 @@ export const isCurrentGraphRequest = (input: string): boolean => {
       /(?:[和与跟比对]当前|当前(?:的)?(?:区别|差异|差别|相比))|\b(?:with|versus|vs\.?|and)\s+(?:the\s+)?current\b/iu.test(
         text,
       ))
+  );
+};
+
+export const isSelectedGraphRequest = (input: string): boolean => {
+  const text = omitNegatedGraphWrites(input.normalize("NFKC"));
+  return (
+    isHistoricalGraphRequest(text) ||
+    /(?:这[张幅]|(?:选中|选的|所选|引用)(?:的)?(?:那[张幅]|这[张幅])?(?:历史)?)(?:架构图|系统图|画布|草稿|图(?![片标表像]))|\b(?:this|that|selected|referenced)\s+(?:architecture\s+)?(?:diagram|graph|canvas|draft)\b/iu.test(text) ||
+    /^\s*(?:(?:请问|你觉得|你认为|为什么要?|为何|为啥)\s*)?(?:(?:这样|这么)(?:设计|连线|连接|安排)|(?:这套|这个)(?:架构|设计|方案|流程))(?=$|[\s，。,.!?！？]|行吗|好吗|合理|怎么样|有什么|有没有|是否|有何|会不会|的原因|为什么|为何|怎么|如何)/u.test(text)
   );
 };

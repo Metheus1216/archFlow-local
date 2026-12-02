@@ -1,8 +1,16 @@
 import {
   AgentDecision,
+  type AgentDestination,
   type AgentIntent,
   type AgentTurn,
 } from "@arch-flow/shared";
+import { normalizeRequest, readStandaloneReply } from "./conversation-agent.js";
+import {
+  isCurrentGraphRequest,
+  isSelectedGraphRequest,
+  omitNegatedGraphWrites,
+} from "./graph-reference.js";
+import { parseKnowledgeRequest } from "./knowledge-request.js";
 import { AgentExecutionError, type CreateAgentEngineOptions } from "./ports.js";
 
 const EXACT_COMMANDS: ReadonlyArray<{
@@ -25,7 +33,6 @@ const EXACT_COMMANDS: ReadonlyArray<{
     intent: "query_knowledge",
     phrases: ["搜索项目知识库", "查询项目文档", "search the project documents"],
   },
-  { intent: "general_chat", phrases: ["你好", "hi", "hello"] },
 ];
 
 // Contrast examples participate in the margin even when their intent cannot short-circuit.
@@ -44,13 +51,26 @@ const INTENT_EXAMPLES: ReadonlyArray<{ intent: AgentIntent; text: string }> = [
 const SEMANTIC_MIN_SIMILARITY = 0.87;
 const SEMANTIC_MIN_MARGIN = 0.09;
 
-const normalizeForMatch = (input: string): string =>
-  input
-    .normalize("NFKC")
-    .toLowerCase()
-    .trim()
-    .replace(/[。.!?？]+$/u, "")
-    .trim();
+const PROJECT_SCOPE = /(?:(?:本|当前|这个|该|我的|我们的)(?:项目|系统|架构|画布)|项目(?:的|中|里|资料|文档|知识库|约束|部署)|\b(?:(?:the|this|our|my|current)\s+project|our\s+(?:system|architecture|deployment))\b)/iu;
+const GRAPH_COMMAND = /(?:^|[，,。.!?！？；;\n])\s*(?:请|帮我|给我|能否|能不能|可以|先|再|把|将|给\s*)*(?:生成|创建|画|绘制|修改|重画|改|解释|解读)[^，,。.!?！？；;\n]{0,32}(?:架构图|系统图|流程图|画布|草稿|系统)|\b(?:draw|generate|create|edit|modify|explain)\s+(?:me\s+)?(?:a|an|the)\s+(?:architecture\s+)?(?:diagram|canvas)\b/iu;
+const resolveDestination = (turn: AgentTurn, decision: AgentDecision): AgentDestination => {
+  const taskInput = omitNegatedGraphWrites(turn.input);
+  if (
+    decision.destination !== "conversation" ||
+    decision.intents.length !== 1 ||
+    decision.intents[0] !== "general_chat" ||
+    decision.question !== null ||
+    decision.knowledgeDependentIntents?.length ||
+    Object.keys(decision.constraintUpdates).length ||
+    turn.attachments.length ||
+    PROJECT_SCOPE.test(taskInput) ||
+    GRAPH_COMMAND.test(taskInput) ||
+    isCurrentGraphRequest(turn.input) ||
+    (turn.referencedGraph && isSelectedGraphRequest(turn.input)) ||
+    parseKnowledgeRequest(turn.input)?.directed
+  ) return "project";
+  return "conversation";
+};
 
 const safeForSemanticMatch = (input: string): boolean =>
   input.length <= 96 &&
@@ -174,8 +194,17 @@ export const createIntentRouter = ({
   ): Promise<{
     source: "rule" | "semantic" | "model";
     decision: AgentDecision;
+    standaloneReply?: string;
   }> => {
-    const text = normalizeForMatch(turn.input);
+    const standaloneReply = readStandaloneReply(turn.input);
+    if (standaloneReply !== undefined)
+      return {
+        source: "rule",
+        decision: { ...decisionFor("general_chat", turn.input), destination: "conversation" },
+        standaloneReply,
+      };
+
+    const text = normalizeRequest(turn.input);
     const rule = EXACT_COMMANDS.find(({ phrases }) => phrases.includes(text));
     if (rule)
       return { source: "rule", decision: decisionFor(rule.intent, turn.input) };
@@ -188,9 +217,10 @@ export const createIntentRouter = ({
       };
 
     signal?.throwIfAborted();
+    const decision = parseAgentDecision(await model.classify(turn, signal));
     return {
       source: "model",
-      decision: parseAgentDecision(await model.classify(turn, signal)),
+      decision: { ...decision, destination: resolveDestination(turn, decision) },
     };
   };
 };

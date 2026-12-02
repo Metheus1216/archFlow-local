@@ -71,7 +71,24 @@ export const AgentTurn = z.strictObject({
 });
 export type AgentTurn = z.infer<typeof AgentTurn>;
 
+export const AgentConversationInput = AgentTurn.pick({ input: true, history: true });
+export type AgentConversationInput = z.infer<typeof AgentConversationInput>;
+
+export const AgentRouteContext = z.strictObject({
+  input: AgentTurn.shape.input,
+  history: AgentTurn.shape.history,
+  hasCanvas: z.boolean(),
+  hasSelectedGraph: z.boolean(),
+  knownConstraintKeys: z.array(AgentConstraintKey).max(AgentConstraintKey.options.length),
+  hasAttachments: z.boolean(),
+});
+export type AgentRouteContext = z.infer<typeof AgentRouteContext>;
+
+export const AgentDestination = z.enum(["conversation", "project"]);
+export type AgentDestination = z.infer<typeof AgentDestination>;
+
 export const AgentDecision = z.strictObject({
+  destination: AgentDestination.optional(),
   intents: z.array(AgentIntent).max(AgentIntent.options.length),
   rewrittenInput: SendMessageInput.shape.content,
   complexity: z.enum(["simple", "complex"]),
@@ -84,11 +101,23 @@ export const AgentDecision = z.strictObject({
 });
 export type AgentDecision = z.infer<typeof AgentDecision>;
 
+export const AgentRenameRequest = z.strictObject({
+  target: SendMessageInput.shape.content.optional(),
+  byId: z.boolean().optional(),
+  expectedLabel: SendMessageInput.shape.content.optional(),
+  newLabel: SendMessageInput.shape.content.optional(),
+});
+export type AgentRenameRequest = z.infer<typeof AgentRenameRequest>;
+
 export const AgentCheckpoint = z.strictObject({
   decision: AgentDecision,
   question: AgentDecision.shape.question.unwrap(),
   attempts: Count.max(AGENT_CLARIFICATION_LIMIT),
   conflictKey: AgentConstraintKey.optional(),
+  rename: z.strictObject({
+    request: AgentRenameRequest,
+    answerKind: z.enum(["target", "name", "command"]).optional(),
+  }).optional(),
 });
 export type AgentCheckpoint = z.infer<typeof AgentCheckpoint>;
 
@@ -104,6 +133,18 @@ export const AgentTask = z.strictObject({
   requiresKnowledge: z.boolean(),
 });
 export type AgentTask = z.infer<typeof AgentTask>;
+
+export const AgentProjectTaskInput = z.strictObject({
+  input: AgentTurn.shape.input.optional(),
+  understoodRequest: AgentDecision.shape.rewrittenInput.optional(),
+  task: AgentTask,
+  history: AgentTurn.shape.history,
+  constraints: AgentConstraints,
+  graph: GraphInput.optional(),
+  evidence: z.array(Citation.pick({ fileName: true, snippet: true, score: true })),
+  alreadyAnswered: z.array(z.string()).max(AGENT_PLAN_LIMIT - 1),
+});
+export type AgentProjectTaskInput = z.infer<typeof AgentProjectTaskInput>;
 
 export const AgentPlan = z.strictObject({
   tasks: z.array(AgentTask).min(1).max(AGENT_PLAN_LIMIT),
@@ -125,6 +166,9 @@ export const AgentTaskResult = z.strictObject({
 });
 export type AgentTaskResult = z.infer<typeof AgentTaskResult>;
 
+export const AgentConversationResult = AgentTaskResult.pick({ text: true });
+export type AgentConversationResult = z.infer<typeof AgentConversationResult>;
+
 export const AgentTurnResult = z.discriminatedUnion("status", [
   z.strictObject({
     status: z.literal("waiting_input"),
@@ -134,6 +178,7 @@ export const AgentTurnResult = z.discriminatedUnion("status", [
   }),
   z.strictObject({
     status: z.literal("succeeded"),
+    destination: AgentDestination.optional(),
     text: z.string().min(1),
     constraints: AgentConstraints,
     citations: z.array(Citation),
