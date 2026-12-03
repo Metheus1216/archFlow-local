@@ -596,6 +596,7 @@ describe("local mock run lifecycle", () => {
     "按项目缓存规范修改商品查询，订单链路保持原样，再解释改完的流程",
     "按规范改图，再解释",
     "按《项目缓存规范》修改当前架构图，再解释",
+    "按《项目缓存规范》新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线",
   ])(
     "keeps the saved diagram when a requested standard is unavailable (%s)",
     async (content) => {
@@ -620,6 +621,489 @@ describe("local mock run lifecycle", () => {
       });
     },
   );
+
+  it("adds only the named cache node and its directed link in the fixture preview", async () => {
+    const original = GraphInput.parse({
+      nodes: [
+        {
+          id: "gateway",
+          type: "gateway",
+          label: "API 网关",
+          description: "校验调用方",
+        },
+        {
+          id: "service",
+          type: "service",
+          label: "库存服务",
+          description: "管理库存",
+        },
+      ],
+      edges: [
+        {
+          id: "inventory",
+          source: "gateway",
+          target: "service",
+          label: "查询库存",
+        },
+      ],
+    });
+    const { store, runtime } = await setupFixtureDraft(original);
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "先解释当前画布。新增名为 Redis 的缓存节点，只加一条从库存服务到 Redis 的连线。原有节点和连线不变。最后解释改完的画布。",
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    const result = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(result.run.status).toBe("succeeded");
+    expect(result.assistantMessage.content).toMatch(
+      /修改前的画布包含 2 个组件和 1 条连接。.*库存服务 → Redis.*修改后的画布包含 3 个组件和 2 条连接。/su,
+    );
+    const graph = GraphInput.parse(result.assistantMessage.graphSnapshot);
+    const cache = graph.nodes.at(-1);
+    expect(graph.nodes).toEqual([
+      ...original.nodes,
+      { id: expect.any(String), type: "cache", label: "Redis" },
+    ]);
+    expect(graph.edges).toEqual([
+      ...original.edges,
+      { id: expect.any(String), source: "service", target: cache?.id },
+    ]);
+    expect(frames.filter(({ frame }) => frame.type === "graph")).toMatchObject([
+      { frame: { graph, replace: true } },
+    ]);
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: graph,
+      draftVersion: 2,
+    });
+  });
+
+  it("keeps the scoped edit when an explanation note says to only explain existing nodes", async () => {
+    const original = GraphInput.parse({
+      nodes: [
+        { id: "gateway", type: "gateway", label: "API 网关" },
+        { id: "service", type: "service", label: "库存服务" },
+      ],
+      edges: [{ id: "request", source: "gateway", target: "service" }],
+    });
+    const { store, runtime } = await setupFixtureDraft(original);
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "先解释当前架构图的库存链路，再增加一个名为 Redis 的缓存节点，只加库存服务到 Redis 的连线，最后解释新版库存链路。原有节点和连线不变。解释原图时只说明已有节点，不提 Redis。",
+      },
+      randomUUID(),
+    );
+
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const result = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(result.run.status).toBe("succeeded");
+    expect(result.assistantMessage.content).toMatch(
+      /修改前的画布包含 2 个组件和 1 条连接。[\s\S]*API 网关 → 库存服务[\s\S]*已新增「Redis」缓存节点，连线为 库存服务 → Redis。[\s\S]*修改后的画布包含 3 个组件和 2 条连接。/u,
+    );
+    expect(result.assistantMessage.content.slice(
+      0,
+      result.assistantMessage.content.indexOf("已新增"),
+    )).not.toContain("Redis");
+    const graph = GraphInput.parse(result.assistantMessage.graphSnapshot);
+    const cache = graph.nodes.at(-1);
+    expect(graph.nodes).toEqual([
+      ...original.nodes,
+      { id: expect.any(String), type: "cache", label: "Redis" },
+    ]);
+    expect(graph.edges).toEqual([
+      ...original.edges,
+      { id: expect.any(String), source: "service", target: cache?.id },
+    ]);
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: graph,
+      draftVersion: 2,
+    });
+  });
+
+  it("still requires project evidence for an explained scoped cache edit", async () => {
+    const original = GraphInput.parse({
+      nodes: [
+        { id: "gateway", type: "gateway", label: "API 网关" },
+        { id: "service", type: "service", label: "库存服务" },
+      ],
+      edges: [{ id: "request", source: "gateway", target: "service" }],
+    });
+    const { store } = await setupFixtureDraft(original);
+    const searchKnowledge = vi.fn().mockResolvedValue({
+      citations: [
+        {
+          fileId: "cache-rules",
+          fileName: "缓存规范.md",
+          snippet: "库存查询使用 Redis 缓存。",
+          score: 1,
+        },
+      ],
+    });
+    const runtime = createMockRunRuntime(store, createFixtureAgent(searchKnowledge));
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "解释当前架构图的库存链路。按《缓存规范》增加一个名为 Redis 的缓存节点，只加库存服务到 Redis 的连线，最后解释新版库存链路。原有节点和连线不变。解释原图时只说明已有节点，不提 Redis。",
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+
+    expect(searchKnowledge).toHaveBeenCalledOnce();
+    expect(frames.some(({ frame }) =>
+      frame.type === "graph" || frame.type === "citation",
+    )).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "failed", error: { code: "AGENT_KNOWLEDGE_REQUIRED" } },
+      assistantMessage: { graphSnapshot: null },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: original,
+      draftVersion: 1,
+    });
+  });
+
+  it("explains the generated and modified graphs in sequence and saves the resulting fixture once", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "先为库存服务生成架构图，再解释初稿，再新增名为 Redis 的缓存节点，只加一条从库存服务到 Redis 的连线。最后解释改完的画布。",
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    const result = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(result.run.status).toBe("succeeded");
+    expect(result.assistantMessage.content).toMatch(
+      /初版画布包含 4 个组件和 3 条连接。.*库存服务 → Redis.*修改后的画布包含 5 个组件和 4 条连接。/su,
+    );
+    const graph = GraphInput.parse(result.assistantMessage.graphSnapshot);
+    const cache = graph.nodes.find(({ label }) => label === "Redis");
+    expect(cache).toMatchObject({ type: "cache" });
+    expect(graph.edges).toContainEqual({
+      id: expect.any(String),
+      source: "service",
+      target: cache?.id,
+    });
+    expect(frames.filter(({ frame }) => frame.type === "graph")).toMatchObject([
+      { frame: { graph, replace: true } },
+    ]);
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: graph,
+      draftVersion: 1,
+    });
+  }, 10_000);
+
+  it("keeps the prior draft through subject and source questions for a generated graph", async () => {
+    const { store, runtime } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "先生成架构图，再新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线。最后解释改完的画布。",
+      },
+      randomUUID(),
+    );
+    const subjectFrames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    expect(subjectFrames.some(({ frame }) => frame.type === "graph")).toBe(
+      false,
+    );
+    const needsSubject = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(needsSubject).toMatchObject({
+      run: { status: "waiting_input" },
+      assistantMessage: {
+        content: "你想为哪个系统绘制架构图？",
+        graphSnapshot: null,
+      },
+    });
+    const subjectInterruptId = needsSubject.assistantMessage.metadata?.card?.id;
+    if (!subjectInterruptId) throw new Error("应先询问要绘制的系统");
+    const withSubject = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "库存服务", interruptId: subjectInterruptId },
+      randomUUID(),
+    );
+    expect(withSubject.runId).toBe(run.runId);
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(pending).toMatchObject({
+      run: { status: "waiting_input" },
+      assistantMessage: { graphSnapshot: null },
+    });
+    expect(pending.assistantMessage.content).toContain("订单服务");
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: { nodes: [{ label: "订单服务" }], edges: [] },
+      draftVersion: 1,
+    });
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问新画布中的起点");
+
+    const resumed = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "节点 ID: service", interruptId },
+      randomUUID(),
+    );
+    expect(resumed.runId).toBe(run.runId);
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const completed = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(completed.run.status).toBe("succeeded");
+    expect(completed.assistantMessage.content).toContain("库存服务 → Redis");
+    const draft = (await store.read(ACCOUNT)).conversations[0];
+    expect(draft?.draftVersion).toBe(2);
+    expect(draft?.draftGraph?.nodes).toContainEqual({
+      id: "service",
+      type: "service",
+      label: "库存服务",
+    });
+  }, 10_000);
+
+  it("applies a named cache only after the fixture clarification selects one source by ID", async () => {
+    const original = GraphInput.parse({
+      nodes: [
+        { id: "inventory-primary", type: "service", label: "库存服务" },
+        { id: "inventory-replica", type: "service", label: "库存服务" },
+      ],
+      edges: [],
+    });
+    const { store, runtime } = await setupFixtureDraft(original);
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content: "新增名为 Redis 的缓存节点，只加一条从库存服务到 Redis 的连线",
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    expect(pending.run.status).toBe("waiting_input");
+    expect(pending.assistantMessage.content).toContain(
+      "inventory-primary、inventory-replica",
+    );
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: original,
+      draftVersion: 1,
+    });
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问连线起点");
+
+    const restarted = createMockRunRuntime(store, createFixtureAgent());
+    const resumed = await restarted.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "节点 ID: inventory-replica", interruptId },
+      randomUUID(),
+    );
+    expect(resumed.runId).toBe(run.runId);
+    await (await restarted.stream(ACCOUNT, run.runId)).text();
+    const completed = await restarted.snapshot(ACCOUNT, run.runId);
+    expect(completed.run.status).toBe("succeeded");
+    const graph = GraphInput.parse(completed.assistantMessage.graphSnapshot);
+    expect(graph.edges).toEqual([
+      {
+        id: expect.any(String),
+        source: "inventory-replica",
+        target: graph.nodes.at(-1)?.id,
+      },
+    ]);
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: graph,
+      draftVersion: 2,
+    });
+  });
+
+  it("explains the current fixture graph after canceling a pending cache edit", async () => {
+    const { store, runtime } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content: "新增名为 Redis 的缓存节点，只加一条从库存服务到 Redis 的连线",
+      },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问连线起点");
+
+    const resumed = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "不用改图，只解释当前图", interruptId },
+      randomUUID(),
+    );
+    expect(resumed.runId).toBe(run.runId);
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, resumed.runId)).text(),
+    );
+    expect(frames.some(({ frame }) =>
+      frame.type === "graph" || frame.type === "interrupt",
+    )).toBe(false);
+    expect(frames.some(({ frame }) =>
+      frame.type === "text-delta" && frame.content.includes("订单服务"),
+    )).toBe(true);
+    expect(await runtime.snapshot(ACCOUNT, resumed.runId)).toMatchObject({
+      run: { status: "succeeded" },
+      assistantMessage: {
+        content: expect.stringMatching(/已取消[\s\S]*当前画布[\s\S]*订单服务/u),
+        graphSnapshot: null,
+      },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: { nodes: [{ id: "service", label: "订单服务" }], edges: [] },
+      draftVersion: 1,
+    });
+  });
+
+  it("does not ask to clarify an empty graph after declining an initial cache edit", async () => {
+    const store = setup();
+    const runtime = createMockRunRuntime(store, createFixtureAgent());
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "不要加缓存，只解释当前图" },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+
+    expect(frames.some(({ frame }) =>
+      frame.type === "graph" || frame.type === "interrupt",
+    )).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "succeeded" },
+      assistantMessage: {
+        content: expect.stringMatching(/已取消本轮缓存新增。[\s\S]*当前画布为空/u),
+        graphSnapshot: null,
+      },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: null,
+      draftVersion: 0,
+    });
+  });
+
+  it("requires project evidence added in a cache clarification", async () => {
+    const { store, runtime } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content: "新增名为 Redis 的缓存节点，只加一条从库存服务到 Redis 的连线",
+      },
+      randomUUID(),
+    );
+    await (await runtime.stream(ACCOUNT, run.runId)).text();
+    const pending = await runtime.snapshot(ACCOUNT, run.runId);
+    const interruptId = pending.assistantMessage.metadata?.card?.id;
+    if (!interruptId) throw new Error("应先询问连线起点");
+
+    const resumed = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content:
+          "按《部署规范》新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线",
+        interruptId,
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, resumed.runId)).text(),
+    );
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, resumed.runId)).toMatchObject({
+      run: { status: "failed", error: { code: "AGENT_KNOWLEDGE_REQUIRED" } },
+      assistantMessage: { graphSnapshot: null },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftGraph: { nodes: [{ label: "订单服务" }], edges: [] },
+      draftVersion: 1,
+    });
+  });
+
+  it("rejects a named cache write against a selected historical graph in the fixture preview", async () => {
+    const { store, runtime, graphReferenceMessageId } =
+      await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      {
+        content: "新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线",
+        graphReferenceMessageId,
+      },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: {
+        status: "failed",
+        error: { code: "AGENT_GRAPH_REFERENCE_READ_ONLY" },
+      },
+      assistantMessage: { graphSnapshot: null },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 1,
+      draftGraph: { nodes: [{ label: "订单服务" }], edges: [] },
+    });
+  });
+
+  it("does not write a cache node when the request only discusses whether one is needed", async () => {
+    const { store, runtime } = await setupFixtureDraft();
+    const run = await runtime.accept(
+      ACCOUNT,
+      CONVERSATION,
+      { content: "给订单查询加缓存，好吗？" },
+      randomUUID(),
+    );
+    const frames = readFrames(
+      await (await runtime.stream(ACCOUNT, run.runId)).text(),
+    );
+    expect(frames.some(({ frame }) => frame.type === "graph")).toBe(false);
+    expect(await runtime.snapshot(ACCOUNT, run.runId)).toMatchObject({
+      run: { status: "succeeded" },
+      assistantMessage: { graphSnapshot: null },
+    });
+    expect((await store.read(ACCOUNT)).conversations[0]).toMatchObject({
+      draftVersion: 1,
+      draftGraph: { nodes: [{ label: "订单服务" }], edges: [] },
+    });
+  });
 
   it("adds a product query cache without editing the order service named for preservation", async () => {
     const original = GraphInput.parse({

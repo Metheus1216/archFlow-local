@@ -1,17 +1,25 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import {
+  AgentExecutionError,
+  CACHE_ADDITION_QUESTION,
   GRAPH_REFERENCE_QUESTION,
   GRAPH_REFERENCE_READ_ONLY_MESSAGE,
+  checkCacheAddition,
+  isCacheAdditionDiscussion,
   isCurrentGraphRequest,
   isHistoricalGraphRequest,
   isSelectedGraphRequest,
+  locateCacheSource,
+  readCacheAddition,
+  readCacheCancellationExplanation,
   readStandaloneReply,
 } from "@arch-flow/agent";
 import {
   AGENT_CLARIFICATION_LIMIT,
   ERROR_CODES,
   GraphInput,
+  type AgentCheckpoint,
   type AgentIntent,
   type AgentTurnResult,
   type CardOption,
@@ -28,7 +36,7 @@ const CHUNK_DELAY_MS = 450;
 const GRAPH_REQUEST = /架构|图|画布|\b(?:diagram|graph|architecture)\b/iu;
 const GRAPH_READ =
   /^(?:请|帮我|请帮我)?\s*(?:(?:只|仅)(?:想|需要)?\s*)?(?:解释|说明|介绍|怎么看|explain|describe)/i;
-const CACHE_ADDITION =
+const QUERY_CACHE_ADDITION =
   /^(?:请\s*)?(?:(?:帮我|给我)\s*)?(?:(?:给|为|在)\s*(?<target>.+?)\s*)?(?:添加|增加|加入|加上|接入|加)\s*(?:(?:一个|一层|个)\s*)?(?:Redis\s*)?(?:查询)?缓存(?:节点)?\s*吧?$/iu;
 const READ_ONLY =
   /(?:只|仅)(?:想|需要)?(?:解释|说明)|(?:不要|不用|无需|请勿|别)(?:再|去)?(?:修改|改动|编辑|添加|增加|加上?|调整|接入)(?:当前)?(?:架构图|画布|缓存)|\b(?:do not|don't)\s+(?:edit|modify|change|add)\b/iu;
@@ -117,6 +125,37 @@ const describeGraph = (graph: GraphInput, name: string) => {
   return parts;
 };
 
+const appendCacheNode = (
+  draft: GraphInput,
+  sourceId: string,
+  label: string,
+) => {
+  const cache = { id: randomUUID(), type: "cache", label };
+  const candidate = GraphInput.safeParse({
+    ...draft,
+    nodes: [...draft.nodes, cache],
+    edges: [
+      ...draft.edges,
+      { id: randomUUID(), source: sourceId, target: cache.id },
+    ],
+  });
+  if (!candidate.success) {
+    throw new MockRunError(
+      422,
+      ERROR_CODES.GRAPH_INVALID,
+      "缓存节点无法写入当前画布，请检查画布的结构或大小。",
+    );
+  }
+  try {
+    checkCacheAddition(draft, candidate.data, sourceId, label);
+  } catch (error) {
+    if (error instanceof AgentExecutionError)
+      throw new MockRunError(422, error.code, error.message);
+    throw error;
+  }
+  return candidate.data;
+};
+
 const serviceTarget = (name: string) =>
   name
     .trim()
@@ -154,46 +193,23 @@ const editQueryCache = (draft: GraphInput | null, target?: string) => {
   const database = draft.nodes.find(
     ({ id, type }) => type === "database" && connections.has(id),
   );
-  const cache = existing ?? {
-    id: randomUUID(),
-    type: "cache",
-    label: "查询缓存",
-  };
-  let graph: GraphInput | null = null;
-  if (!existing) {
-    const edited = GraphInput.safeParse({
-      ...draft,
-      nodes: [...draft.nodes, cache],
-      edges: [
-        ...draft.edges,
-        { id: randomUUID(), source: service.id, target: cache.id },
-      ],
-    });
-    if (!edited.success) {
-      throw new MockRunError(
-        422,
-        ERROR_CODES.GRAPH_INVALID,
-        "查询缓存无法写入当前画布，请检查图的结构或大小。",
-      );
-    }
-    graph = edited.data;
-  }
-
+  const label = existing?.label ?? "查询缓存";
+  const graph = existing ? null : appendCacheNode(draft, service.id, label);
   const miss = database ? `未命中时读取${database.label}。` : "";
   return {
     graph,
     parts: [
-      existing
-        ? `查询链路已连接${cache.label}。`
-        : "我在查询链路上补充了缓存节点。",
-      `\n\n查询请求到达${service.label}后先访问${cache.label}。命中时直接返回。${miss}`,
+      existing ? `查询链路已连接${label}。` : "我在查询链路上补充了缓存节点。",
+      `\n\n查询请求到达${service.label}后先访问${label}。命中时直接返回。${miss}`,
     ],
   };
 };
 
 export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockRunDriver => ({
-  clarificationOptions: ({ decision }) =>
-    decision.intents.includes("generate_graph") ? OPTIONS : [],
+  clarificationOptions: ({ decision, cacheAddition }) =>
+    decision.intents.includes("generate_graph") && !cacheAddition?.answerKind
+      ? OPTIONS
+      : [],
   execute: async (
     turn,
     { userId, signal, resume, onStage, onTextDelta },
@@ -232,11 +248,22 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
     const command =
       instruction.split(/[，。！、；,.!;\n]/u, 1)[0]?.trim() ?? "";
     const readsKnowledge = Boolean(knowledge) && GRAPH_READ.test(request);
-    const readOnly = READ_ONLY.test(instruction) || readsKnowledge;
-    const cacheAddition = readOnly ? null : CACHE_ADDITION.exec(command);
+    const latestInput = resume ? answer : request;
+    const cacheAddition = readCacheAddition(request, resume);
+    const cacheDiscussion = !cacheAddition && isCacheAdditionDiscussion(latestInput);
+    const readOnly = !cacheAddition && (
+      READ_ONLY.test(instruction) || readsKnowledge || Boolean(cacheDiscussion)
+    );
+    const cacheEvidence = cacheAddition?.evidenceInput
+      ? parseMockKnowledgeRequest(cacheAddition.evidenceInput, attachments)
+      : null;
+    const queryCacheAddition =
+      readOnly || cacheAddition ? null : QUERY_CACHE_ADDITION.exec(command);
     const editRequested =
-      cacheAddition !== null ||
-      (!readOnly && Boolean(specification || knowledge) && POLICY_EDIT.test(command));
+      Boolean(cacheAddition || queryCacheAddition) ||
+      (!readOnly &&
+        Boolean(specification || knowledge) &&
+        POLICY_EDIT.test(command));
     const createRequested =
       !readOnly && CREATE_GRAPH.test(command) &&
       (GRAPH_REQUEST.test(command) || DRAW_SYSTEM.test(command));
@@ -254,14 +281,44 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
     const explain = selectedGraph || (!referencedGraph && GRAPH_READ.test(command));
     const generate =
       !editRequested && !explain && (createRequested || resumeGeneration);
-    const clarificationAnswer = answer && !readStandaloneReply(answer) ? answer : "";
-    const subject = generate ? pickSubject(clarificationAnswer || request) : undefined;
+    const generateGraph = generate || Boolean(cacheAddition?.generatesFirst);
+    const clarificationAnswer =
+      answer && !readStandaloneReply(answer) ? answer : "";
+    const generationInstruction = cacheAddition?.generationInstruction;
+    const originalSubject = generationInstruction
+      ? pickSubject(generationInstruction)
+      : undefined;
+    const waitingForSubject = resumeGeneration && !resume?.checkpoint.cacheAddition?.answerKind;
+    const answeredSubject = generationInstruction && !originalSubject && waitingForSubject
+      ? pickSubject(clarificationAnswer)
+      : undefined;
+    const subject = generationInstruction
+      ? originalSubject ?? answeredSubject
+      : generate ? pickSubject(clarificationAnswer || request) : undefined;
+    const pendingCache = cacheAddition && {
+      request: cacheAddition.request,
+      evidenceInput: cacheAddition.evidenceInput,
+      generationInstruction: answeredSubject
+        ? `为${answeredSubject}生成架构图`
+        : generationInstruction,
+      explanationInstructions: cacheAddition.explanationInstructions,
+    };
     onStage("thinking");
     await wait(CHUNK_DELAY_MS, undefined, { signal });
+
+    const streamReply = async (parts: string[]) => {
+      for (const part of parts) {
+        await wait(CHUNK_DELAY_MS, undefined, { signal });
+        await onTextDelta(part);
+      }
+      await wait(CHUNK_DELAY_MS, undefined, { signal });
+      onStage("finalizing");
+    };
 
     const clarify = (
       question: string,
       intent: AgentIntent,
+      pendingCacheAddition?: AgentCheckpoint["cacheAddition"],
     ): AgentTurnResult => {
       const attempts = (resume?.checkpoint.attempts ?? 0) + 1;
       if (attempts > AGENT_CLARIFICATION_LIMIT) {
@@ -281,16 +338,40 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
           attempts,
           question,
           decision: {
-            intents: [intent],
+            intents: pendingCacheAddition?.generationInstruction
+              ? ["generate_graph", "edit_graph"]
+              : [intent],
             rewrittenInput: input,
-            complexity: "simple",
+            complexity: pendingCacheAddition?.generationInstruction
+              ? "complex"
+              : "simple",
             question,
             constraintUpdates: {},
           },
+          ...(pendingCacheAddition
+            ? { cacheAddition: pendingCacheAddition }
+            : {}),
         },
       };
     };
 
+    if (cacheAddition?.canceled || cacheDiscussion === "declined") {
+      const parts = ["已取消本轮缓存新增。"];
+      if (readCacheCancellationExplanation(latestInput)) {
+        const description = draftGraph?.nodes.length
+          ? describeGraph(draftGraph, "当前画布").join("")
+          : "当前画布为空。";
+        parts.push(`\n\n${description}`);
+        await streamReply(parts);
+      }
+      return {
+        status: "succeeded",
+        text: parts.join(""),
+        constraints,
+        citations: [],
+        graph: null,
+      };
+    }
     if (!referencedGraph && needsHistoricalGraph) {
       return clarify(GRAPH_REFERENCE_QUESTION, "explain_graph");
     }
@@ -307,15 +388,16 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
         GRAPH_REFERENCE_READ_ONLY_MESSAGE,
       );
     }
-
-    const usesKnowledge = Boolean(knowledge || specification);
+    const requestedKnowledge = cacheEvidence ?? knowledge;
+    const usesKnowledge = Boolean(requestedKnowledge || specification);
     const knowledgeWrite = usesKnowledge && (editRequested || generate);
     const knowledgeRead = Boolean(knowledge) && !selectedGraph;
     const unrelatedToSelectedGraph = Boolean(referencedGraph && !selectedGraph && !knowledgeRead);
     let evidence: Awaited<ReturnType<MockKnowledgeSearch>> | undefined;
     if (knowledgeWrite || knowledgeRead) {
       onStage("searching_knowledge");
-      if (knowledge && searchKnowledge) evidence = await searchKnowledge(userId, turn, knowledge, signal);
+      if (requestedKnowledge && searchKnowledge)
+        evidence = await searchKnowledge(userId, turn, requestedKnowledge, signal);
     }
     if (knowledgeWrite) {
       throw new MockRunError(
@@ -326,10 +408,9 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
           : `${evidence?.unavailableReason ?? NO_KNOWLEDGE}改图和后续解释未完成。`,
       );
     }
-    if (generate && !subject) {
-      return clarify("你想为哪个系统绘制架构图？", "generate_graph");
+    if (generateGraph && !subject) {
+      return clarify("你想为哪个系统绘制架构图？", "generate_graph", pendingCache);
     }
-
     let graph: GraphInput | null = null;
     let parts: string[];
     const graphForAnswer = selectedGraph ?? draftGraph;
@@ -341,10 +422,52 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
         )]
         : [evidence?.unavailableReason ?? NO_KNOWLEDGE];
     } else if (cacheAddition) {
+      const addition = cacheAddition.request;
+      const clarifyCache = (
+        question: string,
+        answerKind: NonNullable<AgentCheckpoint["cacheAddition"]>["answerKind"],
+      ) => clarify(question, "edit_graph", { ...pendingCache, answerKind });
+      if (!addition) return clarifyCache(CACHE_ADDITION_QUESTION, "command");
+      const generatedGraph = cacheAddition.generatesFirst && subject
+        ? makeGraph(subject)
+        : null;
+      const sourceGraph = generatedGraph ?? draftGraph;
+      if (!sourceGraph) {
+        return clarifyCache(
+          "当前画布为空。请先生成缓存要接入的系统架构图。",
+          "command",
+        );
+      }
+      const source = locateCacheSource(sourceGraph, addition);
+      if (source.status === "waiting_input") {
+        const question = generatedGraph
+          ? `请以本轮生成的初稿为准。${source.question}`
+          : source.question;
+        return clarifyCache(question, source.answerKind);
+      }
+
+      onStage("drafting_graph");
+      graph = appendCacheNode(sourceGraph, source.node.id, addition.label);
+      const explanations = cacheAddition.explanationInstructions;
+      parts = [];
+      if (explanations?.before.length) {
+        parts.push(draftGraph
+          ? describeGraph(draftGraph, "修改前的画布").join("")
+          : "当前还没有架构图可解释。");
+      }
+      if (generatedGraph) {
+        parts.push(explanations?.between.length
+          ? describeGraph(generatedGraph, "初版画布").join("")
+          : `已整理${subject}的架构初稿。`);
+      }
+      parts.push(`已新增「${addition.label}」缓存节点，连线为 ${source.node.label} → ${addition.label}。`);
+      if (explanations?.after.length) parts.push(describeGraph(graph, "修改后的画布").join(""));
+      parts = parts.map((part, index) => index ? `\n\n${part}` : part);
+    } else if (queryCacheAddition) {
       onStage("drafting_graph");
       ({ graph, parts } = editQueryCache(
         draftGraph,
-        cacheAddition.groups?.target,
+        queryCacheAddition.groups?.target,
       ));
     } else if (generate && subject) {
       onStage("drafting_graph");
@@ -371,17 +494,12 @@ export const createFixtureAgent = (searchKnowledge?: MockKnowledgeSearch): MockR
       ];
     }
 
-    for (const part of parts) {
-      await wait(CHUNK_DELAY_MS, undefined, { signal });
-      await onTextDelta(part);
-    }
-    await wait(CHUNK_DELAY_MS, undefined, { signal });
-    onStage("finalizing");
+    await streamReply(parts);
     return {
       status: "succeeded",
       text: parts.join(""),
       constraints:
-        subject && generate
+        subject && generateGraph
           ? { ...constraints, projectGoal: subject }
           : constraints,
       citations,
