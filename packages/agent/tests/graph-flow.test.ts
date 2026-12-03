@@ -281,7 +281,7 @@ describe("Dependent graph tasks", () => {
       explanationGraphs: [["api", "cache"]],
     },
     {
-      input: "新增名为 Redis 的缓存节点，只增加库存服务到 Redis 的连线，原来的节点和连线不动，然后解释加缓存后的库存查询。",
+      input: "新增名为 Redis 的缓存节点，只增加应用 API 到 Redis 的连线，原来的节点和连线不动，然后解释加缓存后的查询。",
       wrongOrder: ["explain_graph", "edit_graph"],
       correctedOrder: ["edit_graph", "explain_graph"],
       repairReason: "explain_candidate",
@@ -570,6 +570,352 @@ describe("Dependent graph tasks", () => {
     expect(model.executeTask).toHaveBeenCalledTimes(1);
     expect(onTextDelta).not.toHaveBeenCalled();
   });
+});
+
+describe("Scoped cache addition", () => {
+  const command = "新增名为 Redis 的缓存节点，只加一条从应用 API 到 Redis 的连线";
+  const database = { id: "db", label: "订单库", type: "database" as const, description: "存订单" };
+  const databaseEdge = { id: "api-db", source: "api", target: "db", label: "写订单" };
+  const graph = {
+    version: 4,
+    nodes: [...draftGraph.nodes, database],
+    edges: [databaseEdge],
+  };
+  const expected = {
+    ...graph,
+    nodes: [...graph.nodes, ...cachePatch.upsertNodes],
+    edges: [...graph.edges, ...cachePatch.upsertEdges],
+  };
+
+  it.each([
+    ["额外节点", { upsertNodes: [...cachePatch.upsertNodes, { id: "spare", label: "备用缓存", type: "cache" }] }],
+    ["错误名称", { upsertNodes: [{ id: "cache", label: "查询缓存", type: "cache" }] }],
+    ["错误类型", { upsertNodes: [{ id: "cache", label: "Redis", type: "database" }] }],
+    ["替换旧节点的说明", { upsertNodes: [...cachePatch.upsertNodes, { ...database, description: "改用 Redis" }] }],
+    ["删除已有节点及其关联边", { removeNodeIds: [database.id] }],
+    ["修改已有连线", { upsertEdges: [...cachePatch.upsertEdges, { ...databaseEdge, label: "改写订单" }] }],
+    ["删除已有连线", { removeEdgeIds: [databaseEdge.id] }],
+    ["反向连线", { upsertEdges: [{ id: "cache-api", source: "cache", target: "api" }] }],
+    ["错误起点", { upsertEdges: [{ id: "db-cache", source: "db", target: "cache" }] }],
+    ["缺少连线", { upsertEdges: [] }],
+    ["多一条连线", { upsertEdges: [...cachePatch.upsertEdges, { id: "cache-db", source: "cache", target: "db" }] }],
+  ] satisfies [string, Partial<GraphPatch>][])("rejects a valid graph with %s before the new explanation", async (_name, changes) => {
+    const model = modelFor(["edit_graph", "explain_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "已完成修改。", patch: { ...cachePatch, ...changes } });
+    const onTextDelta = vi.fn();
+
+    await expect(createAgentEngine({ model }).execute(
+      turn(`${command}。原有节点和连线不变。然后解释新版。`, { draftGraph: graph }),
+      { onTextDelta },
+    )).rejects.toMatchObject({ code: "GRAPH_INVALID", message: expect.stringContaining("缓存") });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["edit_graph"]);
+    expect(onTextDelta).not.toHaveBeenCalled();
+  });
+
+  it("only changes the work graph between the old and new explanations", async () => {
+    const model = modelFor(["explain_graph", "edit_graph"], ["explain_graph", "edit_graph", "explain_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "应用 API 写入订单库。" })
+      .mockResolvedValueOnce({ text: "新增 Redis。", patch: cachePatch })
+      .mockResolvedValueOnce({ text: "应用 API 连到 Redis。" });
+
+    const result = await createAgentEngine({ model }).execute(turn(
+      `先解释当前图的订单链路，再${command}，最后解释新版。原有节点和连线不变。`,
+      { draftGraph: graph },
+    ));
+
+    expect(model.executeTask.mock.calls.filter(([{ task }]) => task.intent === "explain_graph")
+      .map(([{ turn: context }]) => context.draftGraph)).toEqual([graph, expected]);
+    expect(result).toMatchObject({ status: "succeeded", graph: expected });
+  });
+
+  it("requires a specific source when two nodes have the requested name", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "新增 Redis。", patch: cachePatch });
+    const engine = createAgentEngine({ model });
+    const draft = { ...graph, nodes: [...graph.nodes, { ...draftGraph.nodes[0], id: "api-other" }] };
+    const original = turn(`${command}。`, { draftGraph: draft });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a source clarification");
+
+    expect(pending.text).toContain("api-other");
+    expect(model.executeTask).not.toHaveBeenCalled();
+    await expect(engine.execute(original, { resume: { checkpoint: pending.checkpoint, answer: "节点 ID api" } }))
+      .resolves.toMatchObject({ status: "succeeded", graph: {
+        ...draft,
+        nodes: [...draft.nodes, ...cachePatch.upsertNodes],
+        edges: expected.edges,
+      } });
+  });
+
+  it("preserves the read and write order across repeated clarifications", async () => {
+    const model = modelFor(["edit_graph", "explain_graph"], ["explain_graph", "edit_graph", "explain_graph"]);
+    model.classify.mockResolvedValueOnce({
+      intents: ["edit_graph"],
+      rewrittenInput: "修改当前图",
+      complexity: "simple",
+      question: "具体要修改哪里？",
+      constraintUpdates: {},
+    });
+    model.executeTask.mockResolvedValueOnce({ text: "修改前。" })
+      .mockResolvedValueOnce({ text: "新增缓存。", patch: cachePatch })
+      .mockResolvedValueOnce({ text: "修改后。" });
+    const engine = createAgentEngine({ model });
+    const original = turn("修改当前图", { draftGraph: graph });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected a general clarification");
+
+    const needsSource = await engine.execute(original, {
+      resume: {
+        checkpoint: pending.checkpoint,
+        answer: "先解读当前图，再新增名为 Redis 的缓存节点，只把 Redis 和应用 API 连起来，最后解读新版。",
+      },
+    });
+    if (needsSource.status !== "waiting_input") throw new Error("expected a cache source clarification");
+    expect(model.executeTask).not.toHaveBeenCalled();
+
+    const checkpoint = JSON.parse(JSON.stringify(needsSource.checkpoint)) as typeof needsSource.checkpoint;
+    await expect(engine.execute(original, { resume: { checkpoint, answer: command } }))
+      .resolves.toMatchObject({ status: "succeeded", graph: expected });
+    expect(model.executeTask.mock.calls.map(([{ task, turn: context }]) => [task.instruction, context.draftGraph]))
+      .toEqual([
+        ["先解读当前图", graph],
+        [expect.stringContaining("节点 ID「api」"), graph],
+        ["解读新版", expected],
+      ]);
+  });
+
+  it("asks before modifying a freshly generated graph that lacks the named source", async () => {
+    const model = modelFor(["generate_graph", "edit_graph", "explain_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "已生成图。", graph: { nodes: [database], edges: [] } });
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      `为订单系统生成架构图。接着${command}，最后解读新版。`,
+      { draftGraph: graph, constraints: { projectGoal: "订单系统" } },
+    ))).resolves.toMatchObject({ status: "waiting_input", text: expect.stringContaining("起点") });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["generate_graph"]);
+  });
+
+  it("regenerates a graph with the clarified source before applying the cache", async () => {
+    const model = modelFor(["generate_graph", "edit_graph", "explain_graph"]);
+    const plan = planFor(["generate_graph", "edit_graph", "explain_graph"]);
+    plan.tasks[0].instruction = "为用户管理系统生成架构图";
+    model.plan.mockResolvedValue(plan);
+    model.executeTask.mockResolvedValueOnce({ text: "初稿。", graph: { nodes: [database], edges: [] } })
+      .mockResolvedValueOnce({
+        text: "初稿。",
+        graph: { nodes: [{ id: "stock", label: "库存服务", type: "service" }], edges: [] },
+      })
+      .mockResolvedValueOnce({
+        text: "已新增缓存。",
+        patch: { ...cachePatch, upsertEdges: [{ id: "stock-cache", source: "stock", target: "cache" }] },
+      })
+      .mockResolvedValueOnce({ text: "新版已连线。" });
+    const engine = createAgentEngine({ model });
+    const original = turn(
+      "为订单系统生成架构图。然后新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线，最后解释新版。",
+      { draftGraph: graph, constraints: { projectGoal: "订单系统" } },
+    );
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected source clarification");
+
+    const result = await engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "库存服务" },
+    });
+
+    expect(result).toMatchObject({ status: "succeeded", graph: {
+      nodes: [{ id: "stock", label: "库存服务" }, { id: "cache", label: "Redis" }],
+      edges: [{ id: "stock-cache", source: "stock", target: "cache" }],
+    } });
+    const [firstGeneration, nextGeneration] = model.executeTask.mock.calls
+      .filter(([{ task }]) => task.intent === "generate_graph");
+    expect(firstGeneration?.[0].task.instruction).toContain("订单服务");
+    expect(nextGeneration?.[0].task.instruction).toContain("库存服务");
+    expect(nextGeneration?.[0].task.instruction).toContain("为订单系统生成架构图");
+    expect(nextGeneration?.[0].task.instruction).not.toContain("用户管理系统");
+  });
+
+  it("uses the existing draft when clarification switches the cache write to the current graph", async () => {
+    const model = modelFor(["generate_graph", "edit_graph"]);
+    model.executeTask.mockResolvedValueOnce({ text: "初稿。", graph: { nodes: [database], edges: [] } })
+      .mockResolvedValue({ text: "已新增缓存。", patch: cachePatch });
+    const engine = createAgentEngine({ model });
+    const original = turn(`为订单系统生成架构图。然后${command}。`, {
+      draftGraph: graph,
+      constraints: { projectGoal: "订单系统" },
+    });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected source clarification");
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: `改成在当前图${command}。` },
+    })).resolves.toMatchObject({ status: "succeeded", graph: expected });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(["generate_graph", "edit_graph"]);
+  });
+
+  it.each(["original request", "clarification"])("requires the evidence from the %s after the cache source is clarified", async (origin) => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "新增 Redis。", patch: cachePatch });
+    const searchKnowledge = vi.fn().mockResolvedValue([]);
+    const engine = createAgentEngine({ model, searchKnowledge });
+    const scopedRequest = `按《项目缓存规范》${command}。`;
+    const original = turn(origin === "clarification" ? "修改当前图" : scopedRequest, {
+      draftGraph: { ...graph, nodes: [...graph.nodes, { ...draftGraph.nodes[0], id: "api-other" }] },
+    });
+    if (origin === "clarification") model.classify.mockResolvedValueOnce({
+      intents: ["edit_graph"],
+      rewrittenInput: original.input,
+      complexity: "simple",
+      question: "具体要修改哪里？",
+      constraintUpdates: {},
+    });
+    let pending = await engine.execute(original);
+    if (origin === "clarification" && pending.status === "waiting_input")
+      pending = await engine.execute(original, { resume: { checkpoint: pending.checkpoint, answer: scopedRequest } });
+    if (pending.status !== "waiting_input") throw new Error("expected a source clarification");
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "节点 ID api" },
+    })).rejects.toMatchObject({ code: "AGENT_KNOWLEDGE_REQUIRED" });
+    expect(searchKnowledge).toHaveBeenCalledWith(expect.objectContaining({ fileNames: ["项目缓存规范"] }), undefined);
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [`如果${command}，会有什么影响？`, ["general_chat"]],
+    [`不要${command}。`, []],
+    [`在当前图里不要${command}。`, []],
+  ])("keeps the draft unchanged even if a cache discussion is classified as an edit (%s)", async (input, intents) => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockImplementation(async ({ task }) => task.intent === "edit_graph"
+      ? { text: "新增缓存。", patch: cachePatch }
+      : { text: "缓存会增加数据一致性的维护成本。" });
+
+    await expect(createAgentEngine({ model }).execute(turn(input, { draftGraph: graph })))
+      .resolves.toMatchObject({ status: "succeeded", graph: null });
+    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual(intents);
+  });
+
+  it("asks for an explicit direction when a limited request omits it", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({ text: "新增 Redis。", patch: cachePatch });
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      "新增名为 Redis 的缓存节点，只把 Redis 和应用 API 连起来。原有节点和连线不变。",
+      { draftGraph: graph },
+    ))).resolves.toMatchObject({ status: "waiting_input", text: expect.stringContaining("起点") });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("asks before sending a limited named-node request to the generic editor", async () => {
+    const model = modelFor(["edit_graph"]);
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      "请只新增名为 Redis 的缓存节点。",
+      { draftGraph: graph },
+    ))).resolves.toMatchObject({ status: "waiting_input", text: expect.stringContaining("起点") });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("scope-checks a short directed link before accepting the candidate graph", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValueOnce({
+      text: "新增缓存并重命名旧节点。",
+      patch: {
+        ...cachePatch,
+        upsertNodes: [cachePatch.upsertNodes[0]!, { ...database, description: "被改写" }],
+      },
+    });
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      "只新增名为 Redis 的缓存节点，从应用 API 连到 Redis。",
+      { draftGraph: graph },
+    ))).rejects.toMatchObject({ code: "GRAPH_INVALID" });
+    expect(model.executeTask).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects additional write steps before carrying out the requested edit", async () => {
+    const model = modelFor(["edit_graph", "explain_graph"], ["edit_graph", "edit_graph", "explain_graph"]);
+    model.executeTask.mockResolvedValue({ text: "新增 Redis。", patch: cachePatch });
+
+    await expect(createAgentEngine({ model }).execute(turn(`${command}，最后解释新版。`, { draftGraph: graph })))
+      .rejects.toMatchObject({ code: "AGENT_INVALID_PLAN" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("does not reuse a scoped cache edit after an ordinary clarification is canceled", async () => {
+    const model = modelFor(["explain_graph", "edit_graph"], ["explain_graph", "edit_graph", "explain_graph"]);
+    model.classify.mockResolvedValueOnce({
+      intents: ["explain_graph", "edit_graph"],
+      rewrittenInput: "解释当前图，再新增缓存。",
+      complexity: "complex",
+      question: "请确认是否按当前要求修改。",
+      constraintUpdates: {},
+    });
+    model.executeTask.mockImplementation(async ({ task }) => task.intent === "edit_graph"
+      ? { text: "新增缓存。", patch: cachePatch }
+      : { text: "解读架构图。" });
+    const engine = createAgentEngine({ model });
+    const original = turn(
+      "先解释当前图，再新增名为 Redis 的缓存节点，只加一条从应用 API 到 Redis 的连线，最后解释新版。",
+      { draftGraph: graph },
+    );
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected an ordinary clarification");
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "不用改图" },
+    })).resolves.toMatchObject({ status: "succeeded", graph: null, text: expect.stringContaining("取消") });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("explains the unchanged draft when the user replaces a pending cache edit with a read", async () => {
+    const model = modelFor(["explain_graph", "edit_graph"], ["explain_graph", "edit_graph", "explain_graph"]);
+    model.classify.mockResolvedValueOnce({
+      intents: ["explain_graph", "edit_graph"],
+      rewrittenInput: "解释当前图，再新增缓存。",
+      complexity: "complex",
+      question: "请确认是否按当前要求修改。",
+      constraintUpdates: {},
+    });
+    model.resolveClarification.mockResolvedValueOnce({
+      intents: ["explain_graph"],
+      rewrittenInput: "解释当前图",
+      complexity: "simple",
+      question: null,
+      constraintUpdates: {},
+    });
+    model.executeTask.mockImplementation(async ({ task }) => task.intent === "edit_graph"
+      ? { text: "新增缓存。", patch: cachePatch }
+      : { text: "应用 API 写入订单库。" });
+    const engine = createAgentEngine({ model });
+    const original = turn(`先解释当前图，再${command}，最后解释新版。`, { draftGraph: graph });
+    const pending = await engine.execute(original);
+    if (pending.status !== "waiting_input") throw new Error("expected an ordinary clarification");
+
+    await expect(engine.execute(original, {
+      resume: { checkpoint: pending.checkpoint, answer: "不用改图，只解释当前图。" },
+    })).resolves.toMatchObject({ status: "succeeded", graph: null, text: expect.stringContaining("应用 API 写入订单库") });
+    expect(model.executeTask.mock.calls.map(([{ task, turn: context }]) => [task.intent, context.draftGraph]))
+      .toEqual([["explain_graph", graph]]);
+  });
+
+  it("scope-checks a directly quoted cache name instead of using the generic writer", async () => {
+    const model = modelFor(["edit_graph"]);
+    model.executeTask.mockResolvedValue({
+      text: "越界修改。",
+      patch: {
+        ...cachePatch,
+        upsertNodes: [...cachePatch.upsertNodes, { ...database, description: "被修改" }],
+      },
+    });
+
+    await expect(createAgentEngine({ model }).execute(turn(
+      "只新增「Redis」缓存节点，只加一条从应用 API 到 Redis 的连线，原图其他部分保留。",
+      { draftGraph: graph },
+    ))).rejects.toMatchObject({ code: "GRAPH_INVALID" });
+    expect(model.executeTask).toHaveBeenCalledTimes(1);
+  });
+
 });
 
 describe("Scoped canvas rename", () => {

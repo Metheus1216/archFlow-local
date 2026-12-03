@@ -17,7 +17,13 @@ import {
   type Graph,
 } from "@arch-flow/shared";
 import { z } from "zod";
-import { locateCanvasRename, readCanvas } from "./canvas-read.js";
+import {
+  CACHE_ADDITION_QUESTION,
+  isCacheAdditionDiscussion,
+  readCacheAddition,
+  readCacheCancellationExplanation,
+} from "./cache-addition-request.js";
+import { locateCacheSource, locateCanvasRename, readCanvas } from "./canvas-read.js";
 import { answerConversation } from "./conversation-agent.js";
 import {
   GRAPH_REFERENCE_QUESTION,
@@ -130,12 +136,42 @@ const invalidRenamePlan = () => new AgentExecutionError(
   "无法按本轮指定的步骤改名，草稿未更新。请分开提出解释和改名要求。",
 );
 
+const invalidCacheAdditionPlan = () => new AgentExecutionError(
+  ERROR_CODES.AGENT_INVALID_PLAN,
+  "无法按本轮指定步骤新增缓存，草稿未更新。请分开发送其他画布修改要求。",
+);
+
+const bindCacheAdditionTasks = (
+  tasks: AgentTask[],
+  cacheAddition: NonNullable<ReturnType<typeof readCacheAddition>>,
+) => {
+  const writes = tasks.filter(({ intent }) => writesCanvas(intent));
+  const expected = cacheAddition.generatesFirst ? ["generate_graph", "edit_graph"] : ["edit_graph"];
+  if (!isDeepStrictEqual(writes.map(({ intent }) => intent), expected)) throw invalidCacheAdditionPlan();
+  const bound = bindExplanationTasks(tasks, cacheAddition.explanationInstructions, invalidCacheAdditionPlan);
+  const { generationInstruction, request } = cacheAddition;
+  if (!generationInstruction || !request) return bound;
+
+  const selector = request.sourceById ? "ID" : "名称";
+  const sourceHint = `后续会从初稿中查找${selector}为「${request.source}」的节点来连接缓存。请按本步生成要求核对这个起点。`;
+  return bound.map((task) => task.intent === "generate_graph"
+    ? { ...task, instruction: `${generationInstruction}\n${sourceHint}` }
+    : task);
+};
+
 const bindRenameTasks = (tasks: AgentTask[], request: ReturnType<typeof parseRenameRequest>) => {
   const writes = tasks.filter(({ intent }) => writesCanvas(intent));
   const expected = request?.allowsGenerationBefore ? ["generate_graph", "edit_graph"] : ["edit_graph"];
   if (!isDeepStrictEqual(writes.map(({ intent }) => intent), expected)) throw invalidRenamePlan();
 
-  const explanations = request?.explanationInstructions;
+  return bindExplanationTasks(tasks, request?.explanationInstructions, invalidRenamePlan);
+};
+
+const bindExplanationTasks = (
+  tasks: AgentTask[],
+  explanations: NonNullable<ReturnType<typeof parseRenameRequest>>["explanationInstructions"],
+  invalidPlan: () => AgentExecutionError,
+) => {
   if (!explanations) return tasks;
   const firstWriteIndex = tasks.findIndex(({ intent }) => writesCanvas(intent));
   const renameIndex = tasks.findIndex(({ intent }) => intent === "edit_graph");
@@ -144,12 +180,12 @@ const bindRenameTasks = (tasks: AgentTask[], request: ReturnType<typeof parseRen
     if (task.intent !== "explain_graph") return task;
     const phase = index < firstWriteIndex ? "before" : index < renameIndex ? "between" : "after";
     const clauses = explanations[phase];
-    if (!clauses.length || used.has(phase)) throw invalidRenamePlan();
+    if (!clauses.length || used.has(phase)) throw invalidPlan();
     used.add(phase);
     return { ...task, instruction: clauses.join("，") };
   });
   if (used.size !== Object.values(explanations).filter((clauses) => clauses.length > 0).length)
-    throw invalidRenamePlan();
+    throw invalidPlan();
   return bound;
 };
 
@@ -168,12 +204,33 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       onTextDelta,
     }: AgentExecutionOptions = {},
   ): Promise<AgentTurnResult> => {
-    const turn = AgentTurn.parse(input);
-    const continuation = resume && AgentResume.parse(resume);
+    const originalTurn = AgentTurn.parse(input);
+    const resumed = resume && AgentResume.parse(resume);
     signal?.throwIfAborted();
     onStage?.("thinking");
 
-    const chosenReference = turn.referencedGraph;
+    const answerInput = resumed?.answer ?? originalTurn.input;
+    const scopedCache = readCacheAddition(originalTurn.input, resumed);
+    const cacheDiscussion = !scopedCache && isCacheAdditionDiscussion(answerInput);
+    const cacheCanceled = scopedCache?.canceled || cacheDiscussion === "declined";
+    const cancellationExplanation = cacheCanceled ? readCacheCancellationExplanation(answerInput) : undefined;
+    const chosenReference = originalTurn.referencedGraph;
+    if (cacheCanceled && (!cancellationExplanation ||
+      !readCanvas(originalTurn) || (!chosenReference && isHistoricalGraphRequest(cancellationExplanation)))) {
+      const text = !cancellationExplanation ? "已取消本轮缓存新增。"
+        : isHistoricalGraphRequest(cancellationExplanation) ? GRAPH_REFERENCE_QUESTION : "当前画布为空。";
+      onStage?.("finalizing");
+      return {
+        status: "succeeded",
+        text,
+        constraints: originalTurn.constraints,
+        citations: [],
+        graph: null,
+      };
+    }
+    const turn = cancellationExplanation ? { ...originalTurn, input: cancellationExplanation } : originalTurn;
+    const continuation = cancellationExplanation ? undefined : resumed;
+    const cacheAddition = cancellationExplanation ? undefined : scopedCache;
     const latestInput = continuation?.answer ?? turn.input;
     const originalRename = parseRenameRequest(turn.input);
     const clarifiedRename = continuation ? parseRenameRequest(latestInput) : null;
@@ -187,7 +244,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       rename = resumeRename(pendingRename, latestInput);
     if (
       chosenReference &&
-      (rename || isCurrentGraphRequest(turn.input) || isCurrentGraphRequest(latestInput))
+      (rename || cacheAddition || isCurrentGraphRequest(turn.input) || isCurrentGraphRequest(latestInput))
     )
       throw new AgentExecutionError(
         ERROR_CODES.AGENT_GRAPH_REFERENCE_READ_ONLY,
@@ -215,7 +272,18 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         question: GRAPH_REFERENCE_QUESTION,
         constraintUpdates: {},
       };
-    } else if (continuation && pendingRename?.answerKind && !cancelingRename) {
+    } else if (cancellationExplanation) {
+      source = resumed ? "resume" : "rule";
+      decision = {
+        intents: ["explain_graph"],
+        rewrittenInput: cancellationExplanation,
+        complexity: "simple",
+        question: null,
+        constraintUpdates: {},
+      };
+    } else if (continuation && (
+      (pendingRename?.answerKind && !cancelingRename) || continuation.checkpoint.cacheAddition?.answerKind
+    )) {
       source = "resume";
       decision = { ...continuation.checkpoint.decision, question: null };
     } else if (continuation) {
@@ -245,7 +313,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
           constraintUpdates[key] = pending;
         decision = { ...decision, constraintUpdates };
       }
-    } else if (requestedRename?.standalone) {
+    } else if (requestedRename?.standalone || (cacheAddition && !cacheAddition.explains && !cacheAddition.generatesFirst)) {
       source = "rule";
       decision = {
         intents: ["edit_graph"],
@@ -258,7 +326,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       const routed = await route(turn, signal);
       ({ source, decision } = routed);
       signal?.throwIfAborted();
-      if (!hasExplicitRename && decision.destination === "conversation") {
+      if (!hasExplicitRename && !cacheAddition && decision.destination === "conversation") {
         onRoute?.({ source, destination: "conversation", strategy: "direct", intents: decision.intents });
         const text = await answerConversation(
           model,
@@ -279,6 +347,17 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
     }
     signal?.throwIfAborted();
     decision = { ...decision, destination: "project" };
+    if (cacheDiscussion === "discussion" && decision.intents.some(writesCanvas)) {
+      const readIntents = decision.intents.filter((intent) => !writesCanvas(intent));
+      decision = {
+        ...decision,
+        intents: readIntents.length ? readIntents : ["general_chat"],
+        rewrittenInput: latestInput,
+        complexity: readIntents.length > 1 ? "complex" : "simple",
+        question: null,
+        constraintUpdates: {},
+      };
+    }
 
     if (cancelingRename) {
       const reads = decision.intents.filter((intent) => !writesCanvas(intent));
@@ -289,9 +368,22 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
     }
     if (!hasExplicitRename && !pendingRename && !decision.intents.includes("edit_graph"))
       rename = undefined;
-    if (!cancelingRename && !needsReference && !rename && decision.intents.some(writesCanvas) &&
+    if (!cacheAddition && !cancelingRename && !needsReference && !rename && decision.intents.some(writesCanvas) &&
       [turn.input, latestInput].some(needsRenameConfirmation))
       rename = {};
+
+    if (cacheAddition && !needsReference) {
+      const intents: AgentDecision["intents"] = [];
+      if (cacheAddition.explains) intents.push("explain_graph");
+      if (decision.intents.includes("query_knowledge")) intents.push("query_knowledge");
+      if (cacheAddition.generatesFirst) intents.push("generate_graph");
+      intents.push("edit_graph");
+      decision = {
+        ...decision,
+        intents,
+        complexity: intents.length === 1 ? "simple" : "complex",
+      };
+    }
 
     const useSelectedGraph = chosenReference && (
       decision.intents.includes("explain_graph") ||
@@ -321,6 +413,11 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
 
     const generatesBeforeRename = requestedRename?.allowsGenerationBefore === true;
     const renameExplanationOrder = rename && requestedRename?.explanationOrder;
+    const cacheExplanations = cacheAddition?.explanationInstructions;
+    const cacheExplanationOrder = cacheExplanations && {
+      beforeFirstWrite: cacheExplanations.before.length > 0,
+      afterLastWrite: cacheExplanations.after.length > 0,
+    };
     if (rename && !needsReference) {
       const reads = decision.intents.filter((intent) => !writesCanvas(intent));
       if (renameExplanationOrder && !reads.includes("explain_graph")) reads.push("explain_graph");
@@ -347,6 +444,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
     const requestInput = (
       question: string,
       answerKind?: NonNullable<AgentCheckpoint["rename"]>["answerKind"],
+      cacheAdditionAnswerKind?: NonNullable<AgentCheckpoint["cacheAddition"]>["answerKind"],
     ): AgentTurnResult => {
       onRoute?.({ source, destination: "project", strategy: "clarify", intents: decision.intents });
       const attempts = (continuation?.checkpoint.attempts ?? 0) + 1;
@@ -364,6 +462,15 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         checkpoint: {
           decision, question, attempts, conflictKey,
           ...(rename ? { rename: { request: rename, answerKind } } : {}),
+          ...(cacheAddition ? {
+            cacheAddition: {
+              request: cacheAddition.request,
+              answerKind: cacheAdditionAnswerKind,
+              evidenceInput: cacheAddition.evidenceInput,
+              generationInstruction: cacheAddition.generationInstruction,
+              explanationInstructions: cacheExplanations,
+            },
+          } : {}),
         },
         constraints,
         text: question,
@@ -374,6 +481,18 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       const initialGraph = generatesBeforeRename ? undefined : readCanvas(context);
       const binding = locateCanvasRename(rename, context.history, initialGraph);
       if (binding.status === "waiting_input") return requestInput(binding.question, binding.answerKind);
+    }
+    if (cacheAddition) {
+      if (!cacheAddition.request)
+        return requestInput(CACHE_ADDITION_QUESTION, undefined, "command");
+      if (!cacheAddition.generatesFirst) {
+        const cacheGraph = readCanvas(context);
+        if (!cacheGraph)
+          return requestInput("当前画布为空。请先生成缓存要接入的系统架构图。", undefined, "command");
+        const source = locateCacheSource(cacheGraph, cacheAddition.request);
+        if (source.status === "waiting_input")
+          return requestInput(source.question, undefined, source.answerKind);
+      }
     }
 
     const [singleIntent] = decision.intents;
@@ -397,17 +516,24 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         ]
       : await planTasks(model, context, decision, {
           clarificationAnswer: continuation?.answer,
-          explicitExplanationOrder: renameExplanationOrder,
+          explicitExplanationOrder: renameExplanationOrder ?? cacheExplanationOrder,
           signal,
           deadlineAt,
         });
-    const tasks = rename ? bindRenameTasks(proposedTasks, requestedRename) : proposedTasks;
+    const tasks = rename
+      ? bindRenameTasks(proposedTasks, requestedRename)
+      : cacheAddition
+        ? bindCacheAdditionTasks(proposedTasks, cacheAddition)
+        : proposedTasks;
 
     const originalSource = parseKnowledgeRequest(turn.input);
     const latestSource = continuation ? parseKnowledgeRequest(continuation.answer) : null;
-    const requestedSource = latestSource ?? originalSource;
+    const scopedEvidence = cacheAddition?.evidenceInput;
+    const requestedSource = scopedEvidence ? parseKnowledgeRequest(scopedEvidence) : latestSource ?? originalSource;
+    const scopedEvidenceQuery = scopedEvidence &&
+      (getExplicitGraphEvidenceQuery(scopedEvidence) ?? parseKnowledgeRequest(scopedEvidence)?.instruction);
     const explicitGraphEvidenceQuery =
-      (continuation && getExplicitGraphEvidenceQuery(continuation.answer)) ??
+      scopedEvidenceQuery ?? (continuation && getExplicitGraphEvidenceQuery(continuation.answer)) ??
       getExplicitGraphEvidenceQuery(turn.input) ??
       (rename && latestSource?.directed && parseRenameRequest(latestSource.instruction) ? latestInput : undefined) ??
       (rename && originalSource?.directed && parseRenameRequest(originalSource.instruction) ? turn.input : undefined);
@@ -524,10 +650,17 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
                 }
               }
             : undefined;
+        const generationInput = task.intent === "generate_graph" ? cacheAddition?.generationInstruction : undefined;
         return executeProjectTask(
           model,
-          { turn: taskTurn, decision, task, evidence, priorResults: [...priorResults] },
-          { rename, signal, onTextDelta: emit },
+          {
+            turn: generationInput ? { ...taskTurn, input: generationInput } : taskTurn,
+            decision: generationInput ? { ...decision, rewrittenInput: generationInput } : decision,
+            task,
+            evidence,
+            priorResults: [...priorResults],
+          },
+          { rename, cacheAddition: cacheAddition?.request, signal, onTextDelta: emit },
         );
       };
 
@@ -540,7 +673,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
           signal?.throwIfAborted();
           if (sinkFailed) throw error;
           if (explanationPending) {
-            if (rename && task.intent === "edit_graph" && error instanceof AgentExecutionError)
+            if ((rename || cacheAddition) && task.intent === "edit_graph" && error instanceof AgentExecutionError)
               throw new AgentExecutionError(error.code, `${error.message}${EXPLANATION_PENDING}`, { cause: error });
             const code =
               error instanceof AgentExecutionError
@@ -568,6 +701,15 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         }
       }
       const { nextGraph, text } = result;
+      if (task.intent === "generate_graph" && nextGraph && cacheAddition?.request) {
+        const binding = locateCacheSource(nextGraph, cacheAddition.request);
+        if (binding.status === "waiting_input") {
+          const question = binding.answerKind === "source"
+            ? `按现有描述生成的初稿无法唯一定位连线起点「${cacheAddition.request.source}」。请回复希望在初稿中连接的节点名称，补答后会重新生成。`
+            : `生成的初稿已包含「${cacheAddition.request.label}」。${CACHE_ADDITION_QUESTION}补答后会重新生成。`;
+          return requestInput(question, undefined, binding.answerKind);
+        }
+      }
       if (nextGraph) {
         workingGraph = nextGraph;
         graph = nextGraph;

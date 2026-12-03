@@ -1,13 +1,14 @@
 import {
   AgentTaskResult,
   ERROR_CODES,
+  type AgentCacheAddition,
   type AgentIntent,
   type AgentRenameRequest,
   type Graph,
 } from "@arch-flow/shared";
-import { locateCanvasRename } from "./canvas-read.js";
+import { locateCacheSource, locateCanvasRename } from "./canvas-read.js";
 import { omitCanvasSaveStatus } from "./canvas-reply.js";
-import { renameCanvasNode } from "./canvas-write.js";
+import { checkCacheAddition, renameCanvasNode } from "./canvas-write.js";
 import {
   AgentExecutionError,
   type AgentModel,
@@ -36,16 +37,19 @@ export const executeProjectTask = async (
   request: Parameters<AgentModel["executeTask"]>[0],
   {
     rename,
+    cacheAddition,
     signal,
     onTextDelta,
   }: {
     rename?: AgentRenameRequest;
+    cacheAddition?: AgentCacheAddition;
     signal?: AbortSignal;
     onTextDelta?: Parameters<AgentModel["executeTask"]>[2];
   },
 ) => {
   signal?.throwIfAborted();
   const { task, turn } = request;
+  const scopedCache = task.intent === "edit_graph" ? cacheAddition : undefined;
   if (task.intent === "edit_graph" && rename) {
     const binding = locateCanvasRename(rename, turn.history, turn.draftGraph);
     if (binding.status === "ready" && turn.draftGraph)
@@ -56,7 +60,23 @@ export const executeProjectTask = async (
     );
   }
 
-  const output = await model.executeTask(request, signal, onTextDelta);
+  const draft = turn.draftGraph;
+  const source = scopedCache && draft ? locateCacheSource(draft, scopedCache) : undefined;
+  if (source?.status === "waiting_input")
+    throw new AgentExecutionError(ERROR_CODES.GRAPH_INVALID, source.question);
+  const cacheWrite = scopedCache && draft && source?.status === "ready"
+    ? { draft, label: scopedCache.label, node: source.node }
+    : undefined;
+  const scopedRequest = cacheWrite ? {
+    ...request,
+    turn: { ...turn, input: `新增名为「${cacheWrite.label}」的缓存节点，只从节点 ID「${cacheWrite.node.id}」添加一条指向该新节点的连线。` },
+    decision: { ...request.decision, rewrittenInput: `新增名为「${cacheWrite.label}」的缓存节点，只从节点 ID「${cacheWrite.node.id}」添加一条指向该新节点的连线。` },
+    task: {
+      ...task,
+      instruction: `新增一个显示名为「${cacheWrite.label}」的 cache 节点。只添加一条从节点 ID「${cacheWrite.node.id}」指向新节点的连线，保留原图的所有节点和连线。`,
+    },
+  } : request;
+  const output = await model.executeTask(scopedRequest, signal, onTextDelta);
   signal?.throwIfAborted();
   const result = AgentTaskResult.safeParse(output);
   if (!result.success)
@@ -65,10 +85,18 @@ export const executeProjectTask = async (
       "模型返回的任务结果无法读取。",
     );
   const { text } = result.data;
+  const nextGraph = readCandidateGraph(task.intent, result.data, draft);
+  if (cacheWrite && nextGraph) {
+    checkCacheAddition(cacheWrite.draft, nextGraph, cacheWrite.node.id, cacheWrite.label);
+    return {
+      text: `已准备新增「${cacheWrite.label}」缓存节点，以及从「${cacheWrite.node.label}」指向它的连线。`,
+      nextGraph,
+    };
+  }
   return {
     text: writesCanvas(task.intent)
       ? omitCanvasSaveStatus(text) || "架构方案已整理。"
       : text,
-    nextGraph: readCandidateGraph(task.intent, result.data, turn.draftGraph),
+    nextGraph,
   };
 };

@@ -1,5 +1,13 @@
 export { createAgentEngine } from "./engine.js";
+export {
+  CACHE_ADDITION_QUESTION,
+  isCacheAdditionDiscussion,
+  readCacheAddition,
+  readCacheCancellationExplanation,
+} from "./cache-addition-request.js";
+export { locateCacheSource } from "./canvas-read.js";
 export { formatSavedCanvasReply, omitCanvasSaveStatus } from "./canvas-reply.js";
+export { checkCacheAddition } from "./canvas-write.js";
 export { readStandaloneReply } from "./conversation-agent.js";
 export {
   GRAPH_REFERENCE_QUESTION,

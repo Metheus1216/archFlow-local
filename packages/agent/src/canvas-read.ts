@@ -2,15 +2,38 @@ import { isDeepStrictEqual } from "node:util";
 import {
   ERROR_CODES,
   GraphNode,
+  type AgentCacheAddition,
   type AgentCheckpoint,
   type AgentRenameRequest,
   type AgentTurn,
   type Graph,
 } from "@arch-flow/shared";
 import { AgentExecutionError } from "./ports.js";
+import { CACHE_ADDITION_QUESTION } from "./cache-addition-request.js";
 
 export const readCanvas = ({ referencedGraph, draftGraph }: AgentTurn) =>
   referencedGraph?.graph ?? draftGraph;
+
+export const locateCacheSource = (graph: Graph, { label, source, sourceById }: AgentCacheAddition) => {
+  if (graph.nodes.some((node) => node.label === label))
+    return {
+      status: "waiting_input",
+      answerKind: "command",
+      question: `画布已有名为「${label}」的节点。请为新增缓存指定另一个名称，并说明连线起点。${CACHE_ADDITION_QUESTION}`,
+    } as const;
+
+  const matches = graph.nodes.filter(({ id, label }) =>
+    (sourceById !== false && id === source) || (sourceById !== true && label === source),
+  );
+  const [node] = matches;
+  if (matches.length === 1 && node) return { status: "ready", node } as const;
+
+  const candidates = matches.slice(0, 3).map(({ id }) => id).join("、");
+  const question = candidates
+    ? `连线起点「${source}」对应多个节点（${candidates}）。请回复要使用的节点 ID。`
+    : `当前画布找不到连线起点「${source}」。请回复现有节点的名称或 ID。`;
+  return { status: "waiting_input", answerKind: "source", question } as const;
+};
 
 type RenameAnswerKind = NonNullable<NonNullable<AgentCheckpoint["rename"]>["answerKind"]>;
 

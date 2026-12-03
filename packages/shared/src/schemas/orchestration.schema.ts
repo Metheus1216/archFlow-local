@@ -109,6 +109,13 @@ export const AgentRenameRequest = z.strictObject({
 });
 export type AgentRenameRequest = z.infer<typeof AgentRenameRequest>;
 
+export const AgentCacheAddition = z.strictObject({
+  label: GraphNode.shape.label,
+  source: SendMessageInput.shape.content,
+  sourceById: z.boolean().optional(),
+});
+export type AgentCacheAddition = z.infer<typeof AgentCacheAddition>;
+
 export const AgentCheckpoint = z.strictObject({
   decision: AgentDecision,
   question: AgentDecision.shape.question.unwrap(),
@@ -117,6 +124,17 @@ export const AgentCheckpoint = z.strictObject({
   rename: z.strictObject({
     request: AgentRenameRequest,
     answerKind: z.enum(["target", "name", "command"]).optional(),
+  }).optional(),
+  cacheAddition: z.strictObject({
+    request: AgentCacheAddition.optional(),
+    answerKind: z.enum(["source", "command"]).optional(),
+    evidenceInput: SendMessageInput.shape.content.optional(),
+    generationInstruction: SendMessageInput.shape.content.optional(),
+    explanationInstructions: z.strictObject({
+      before: z.array(SendMessageInput.shape.content),
+      between: z.array(SendMessageInput.shape.content),
+      after: z.array(SendMessageInput.shape.content),
+    }).optional(),
   }).optional(),
 });
 export type AgentCheckpoint = z.infer<typeof AgentCheckpoint>;
