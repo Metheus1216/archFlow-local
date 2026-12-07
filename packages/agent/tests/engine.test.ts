@@ -50,6 +50,11 @@ const mockModel = () => ({
   resolveClarification: vi.fn<AgentModel["resolveClarification"]>(),
   plan: vi.fn<AgentModel["plan"]>(),
   executeConversation: vi.fn().mockResolvedValue({ text: "这是通用问题的回答。" }),
+  validateEvidence: vi
+    .fn<NonNullable<AgentModel["validateEvidence"]>>()
+    .mockImplementation(async ({ candidates }) => ({
+      validCandidateIndices: candidates.map((_, index) => index),
+    })),
   executeTask: vi
     .fn<AgentModel["executeTask"]>()
     .mockResolvedValue({ text: "应用 API 承担业务逻辑。" }),
@@ -437,8 +442,10 @@ describe("ArchFlow execution", () => {
   it("uses the authorized project scope for evidence and does not invent a source when none is found", async () => {
     const model = mockModel();
     const searchKnowledge = vi.fn().mockResolvedValue([]);
+    const onToolCall = vi.fn();
     const result = await createAgentEngine({ model, searchKnowledge }).execute(
       turn("搜索项目知识库", { attachments: ["file-1"] }),
+      { onToolCall },
     );
 
     expect(searchKnowledge).toHaveBeenCalledWith(
@@ -449,10 +456,295 @@ describe("ArchFlow execution", () => {
       undefined,
     );
     expect(model.executeTask).not.toHaveBeenCalled();
+    expect(onToolCall).toHaveBeenCalledExactlyOnceWith({
+      tool: "searchKnowledge",
+      success: true,
+    });
     expect(result).toMatchObject({
       status: "succeeded",
       citations: [],
       graph: null,
+    });
+  });
+
+  it("runs a single lookup for an explicit project-data answer", async () => {
+    const query = "角色变更后，用户权限缓存应该多久失效？";
+    const model = mockModel();
+    const searchKnowledge = vi.fn().mockResolvedValue([]);
+
+    const result = await createAgentEngine({ model, searchKnowledge }).execute(
+      turn(`请根据当前项目资料回答：${query}`),
+    );
+
+    expect(searchKnowledge).toHaveBeenCalledExactlyOnceWith(
+      { projectId: "project-1", attachments: [], query },
+      undefined,
+    );
+    expect(result).toMatchObject({
+      status: "succeeded",
+      text: expect.stringContaining("没有检索到可引用的资料"),
+      citations: [],
+      graph: null,
+    });
+    expect(model.classify).not.toHaveBeenCalled();
+    expect(model.plan).not.toHaveBeenCalled();
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("routes a project-data question with a separate graph command through planning", async () => {
+    const input = "请根据当前项目资料回答：订单如何入库？再为订单系统画一张架构图。";
+    const model = mockModel();
+    model.classify.mockResolvedValue(
+      decision({
+        intents: ["query_knowledge", "generate_graph"],
+        complexity: "complex",
+        constraintUpdates: { projectGoal: "订单系统" },
+      }),
+    );
+    model.plan.mockResolvedValue({
+      tasks: [intentTask("query_knowledge"), intentTask("generate_graph")],
+    });
+    model.executeTask.mockResolvedValue({ text: "订单系统。", graph: draftGraph });
+
+    const result = await createAgentEngine({
+      model,
+      searchKnowledge: vi.fn().mockResolvedValue([]),
+    }).execute(turn(input));
+
+    expect(result).toMatchObject({ status: "succeeded", graph: draftGraph });
+    expect(model.plan).toHaveBeenCalledOnce();
+  });
+
+  it("keeps user-specified project scope when the classifier rewrites a lookup", async () => {
+    const query = "按检索到的项目资料回答库存如何扣减";
+    const model = mockModel();
+    model.classify.mockResolvedValue(
+      decision({ intents: ["query_knowledge"], rewrittenInput: query }),
+    );
+    const searchKnowledge = vi.fn().mockResolvedValue([]);
+
+    await createAgentEngine({ model, searchKnowledge }).execute(
+      turn("请在当前项目资料中查找库存扣减方式。"),
+    );
+
+    expect(searchKnowledge).toHaveBeenCalledExactlyOnceWith(
+      { projectId: "project-1", attachments: [], query },
+      undefined,
+    );
+  });
+
+  it("rejects adjacent evidence before generating a knowledge answer", async () => {
+    const query = "用户权限缓存应该在角色变更后多久失效";
+    const validateEvidence = vi.fn().mockResolvedValue({
+      validCandidateIndices: [],
+    });
+    const model = { ...mockModel(), validateEvidence };
+    model.classify.mockResolvedValue(
+      decision({
+        intents: ["query_knowledge"],
+        rewrittenInput: query,
+      }),
+    );
+    const adjacent = {
+      fileId: "file-cache",
+      fileName: "edge-cache-policy.md",
+      snippet: "商品查询缓存 TTL 是 47 秒。",
+      score: 0.62,
+    };
+
+    const result = await createAgentEngine({
+      model,
+      searchKnowledge: vi.fn().mockResolvedValue([adjacent]),
+    }).execute(turn(query));
+
+    expect(validateEvidence).toHaveBeenCalledWith(
+      {
+        query,
+        candidates: [
+          {
+            fileName: adjacent.fileName,
+            snippet: adjacent.snippet,
+          },
+        ],
+      },
+      undefined,
+    );
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      status: "succeeded",
+      text: expect.stringContaining("没有检索到可引用的资料"),
+      citations: [],
+      graph: null,
+    });
+  });
+
+  it("blocks a knowledge-dependent graph write when validation rejects all candidates", async () => {
+    const query = "按项目权限规范修改当前图";
+    const validateEvidence = vi.fn().mockResolvedValue({
+      validCandidateIndices: [],
+    });
+    const model = { ...mockModel(), validateEvidence };
+    model.classify.mockResolvedValue(
+      decision({
+        intents: ["edit_graph"],
+        rewrittenInput: query,
+        knowledgeDependentIntents: ["edit_graph"],
+      }),
+    );
+    const original = turn(query);
+
+    await expect(
+      createAgentEngine({
+        model,
+        searchKnowledge: vi.fn().mockResolvedValue([
+          {
+            fileId: "file-cache",
+            fileName: "edge-cache-policy.md",
+            snippet: "商品查询缓存 TTL 是 47 秒。",
+            score: 0.62,
+          },
+        ]),
+      }).execute(original),
+    ).rejects.toMatchObject({ code: "AGENT_KNOWLEDGE_REQUIRED" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+    expect(original.draftGraph).toEqual(draftGraph);
+  });
+
+  it("preserves retrieval order while keeping only validated evidence", async () => {
+    const query = "商品缓存 TTL 是多少";
+    const validateEvidence = vi.fn().mockResolvedValue({
+      validCandidateIndices: [2, 0],
+    });
+    const model = { ...mockModel(), validateEvidence };
+    model.classify.mockResolvedValue(
+      decision({
+        intents: ["query_knowledge"],
+        rewrittenInput: query,
+      }),
+    );
+    const candidates = [
+      {
+        fileId: "file-a",
+        fileName: "cache.md",
+        snippet: "商品缓存 TTL 是 47 秒。",
+        score: 0.86,
+      },
+      {
+        fileId: "file-b",
+        fileName: "roles.md",
+        snippet: "角色变更后清理权限缓存。",
+        score: 0.73,
+      },
+      {
+        fileId: "file-c",
+        fileName: "appendix.md",
+        snippet: "生产环境沿用 47 秒配置。",
+        score: 0.68,
+      },
+    ];
+
+    const result = await createAgentEngine({
+      model,
+      searchKnowledge: vi.fn().mockResolvedValue(candidates),
+    }).execute(turn(query));
+
+    expect(model.executeTask.mock.calls[0]?.[0].evidence).toEqual([
+      candidates[0],
+      candidates[2],
+    ]);
+    expect(result.citations).toEqual([candidates[0], candidates[2]]);
+  });
+
+  it.each([
+    ["timeout", new Error("validator timed out")],
+    ["connection failure", new Error("validator connection failed")],
+  ])("fails closed when evidence validation has a %s", async (_failure, error) => {
+    const query = "商品缓存 TTL 是多少";
+    const model = { ...mockModel(), validateEvidence: vi.fn().mockRejectedValue(error) };
+    model.classify.mockResolvedValue(
+      decision({ intents: ["query_knowledge"], rewrittenInput: query }),
+    );
+
+    await expect(
+      createAgentEngine({
+        model,
+        searchKnowledge: vi.fn().mockResolvedValue([
+          {
+            fileId: "file-cache",
+            fileName: "cache.md",
+            snippet: "商品缓存 TTL 是 47 秒。",
+            score: 0.9,
+          },
+        ]),
+      }).execute(turn(query)),
+    ).rejects.toBe(error);
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when evidence validation returns an invalid candidate index", async () => {
+    const query = "商品缓存 TTL 是多少";
+    const model = {
+      ...mockModel(),
+      validateEvidence: vi.fn().mockResolvedValue({ validCandidateIndices: [1] }),
+    };
+    model.classify.mockResolvedValue(
+      decision({ intents: ["query_knowledge"], rewrittenInput: query }),
+    );
+
+    await expect(
+      createAgentEngine({
+        model,
+        searchKnowledge: vi.fn().mockResolvedValue([
+          {
+            fileId: "file-cache",
+            fileName: "cache.md",
+            snippet: "商品缓存 TTL 是 47 秒。",
+            score: 0.9,
+          },
+        ]),
+      }).execute(turn(query)),
+    ).rejects.toMatchObject({ code: "AGENT_INVALID_RESPONSE" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when evidence is returned without a validator", async () => {
+    const query = "商品缓存 TTL 是多少";
+    const model = { ...mockModel(), validateEvidence: undefined };
+    model.classify.mockResolvedValue(
+      decision({ intents: ["query_knowledge"], rewrittenInput: query }),
+    );
+
+    await expect(
+      createAgentEngine({
+        model,
+        searchKnowledge: vi.fn().mockResolvedValue([
+          {
+            fileId: "file-cache",
+            fileName: "cache.md",
+            snippet: "商品缓存 TTL 是 47 秒。",
+            score: 0.9,
+          },
+        ]),
+      }).execute(turn(query)),
+    ).rejects.toMatchObject({ code: "AGENT_INVALID_RESPONSE" });
+    expect(model.executeTask).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed knowledge search once and preserves its error", async () => {
+    const model = mockModel();
+    const searchError = new Error("knowledge provider unavailable");
+    const searchKnowledge = vi.fn().mockRejectedValue(searchError);
+    const onToolCall = vi.fn();
+
+    await expect(
+      createAgentEngine({ model, searchKnowledge }).execute(
+        turn("搜索项目知识库"),
+        { onToolCall },
+      ),
+    ).rejects.toBe(searchError);
+    expect(onToolCall).toHaveBeenCalledExactlyOnceWith({
+      tool: "searchKnowledge",
+      success: false,
     });
   });
 

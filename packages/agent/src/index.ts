@@ -17,7 +17,10 @@ export {
   isSelectedGraphRequest,
 } from "./graph-reference.js";
 export { createOpenAIAdapter, createOpenAIEmbedding } from "./llm/openai.js";
+export { createOpenAIVisionCaptioner } from "./llm/vision.js";
+export type { AgentImageCaptioner } from "./llm/vision.js";
 export { KNOWLEDGE_FILE_EXTENSION, parseKnowledgeRequest } from "./knowledge-request.js";
+export { AGENT_PROMPT_VERSION } from "./prompt-version.js";
 export { AgentExecutionError } from "./ports.js";
 export type {
   AgentEmbedding,

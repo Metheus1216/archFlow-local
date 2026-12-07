@@ -10,7 +10,7 @@ import {
   isSelectedGraphRequest,
   omitNegatedGraphWrites,
 } from "./graph-reference.js";
-import { parseKnowledgeRequest } from "./knowledge-request.js";
+import { parseKnowledgeRequest, readProjectEvidenceAnswer } from "./knowledge-request.js";
 import { AgentExecutionError, type CreateAgentEngineOptions } from "./ports.js";
 
 const EXACT_COMMANDS: ReadonlyArray<{
@@ -50,6 +50,7 @@ const INTENT_EXAMPLES: ReadonlyArray<{ intent: AgentIntent; text: string }> = [
 
 const SEMANTIC_MIN_SIMILARITY = 0.87;
 const SEMANTIC_MIN_MARGIN = 0.09;
+const FOLLOW_UP_REQUEST = /[。！？!?；;\n]\s*\S|(?:然后|接着|随后|最后|顺便|另外|再为)|(?:再|并(?:且)?|同时)\s*(?:请|帮我|生成|画|改|调整|删除|解释)|\b(?:and then|also|separately)\b/iu;
 
 const PROJECT_SCOPE = /(?:(?:本|当前|这个|该|我的|我们的)(?:项目|系统|架构|画布)|项目(?:的|中|里|资料|文档|知识库|约束|部署)|\b(?:(?:the|this|our|my|current)\s+project|our\s+(?:system|architecture|deployment))\b)/iu;
 const GRAPH_COMMAND = /(?:^|[，,。.!?！？；;\n])\s*(?:请|帮我|给我|能否|能不能|可以|先|再|把|将|给\s*)*(?:生成|创建|画|绘制|修改|重画|改|解释|解读)[^，,。.!?！？；;\n]{0,32}(?:架构图|系统图|流程图|画布|草稿|系统)|\b(?:draw|generate|create|edit|modify|explain)\s+(?:me\s+)?(?:a|an|the)\s+(?:architecture\s+)?(?:diagram|canvas)\b/iu;
@@ -208,6 +209,15 @@ export const createIntentRouter = ({
     const rule = EXACT_COMMANDS.find(({ phrases }) => phrases.includes(text));
     if (rule)
       return { source: "rule", decision: decisionFor(rule.intent, turn.input) };
+
+    const evidenceQuestion = readProjectEvidenceAnswer(turn.input);
+    if (evidenceQuestion &&
+      !FOLLOW_UP_REQUEST.test(evidenceQuestion) &&
+      !GRAPH_COMMAND.test(omitNegatedGraphWrites(evidenceQuestion)) &&
+      !isCurrentGraphRequest(evidenceQuestion) &&
+      !(turn.referencedGraph && isSelectedGraphRequest(evidenceQuestion))) {
+      return { source: "rule", decision: decisionFor("query_knowledge", evidenceQuestion) };
+    }
 
     const semantic = await matchSemantic(text, signal);
     if (semantic)

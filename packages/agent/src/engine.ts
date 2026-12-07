@@ -3,6 +3,7 @@ import {
   AGENT_CLARIFICATION_LIMIT,
   AgentExtras,
   AgentExtrasInput,
+  EvidenceValidation,
   AgentKnowledgeQuery,
   AgentResume,
   AgentTurn,
@@ -33,10 +34,12 @@ import {
   isSelectedGraphRequest,
 } from "./graph-reference.js";
 import { parseKnowledgeRequest } from "./knowledge-request.js";
+import { chatUsageScope } from "./llm/usage.js";
 import { executeProjectTask } from "./project-tasks.js";
 import {
   AgentExecutionError,
   type AgentExecutionOptions,
+  type AgentModel,
   type CreateAgentEngineOptions,
 } from "./ports.js";
 import {
@@ -54,6 +57,7 @@ const NO_EVIDENCE =
   "当前项目没有检索到可引用的资料。你可以上传并解析相关文档后再试。";
 const EXPLANATION_PENDING = "依赖新版的解释未完成。";
 const MIN_EXPLANATION_RETRY_BUDGET_MS = 1_000;
+const MIN_GRAPH_RETRY_BUDGET_MS = 5_000;
 const EVIDENCE_BASIS_PREFIX =
   /(?:^|[，,。；;？！?!\n])\s*(?:(?:请|帮我|先|再|然后)\s*){0,3}((?:按照?|根据|基于|依据|遵循|参照)\s*)/gu;
 const SOURCE_AND_GRAPH_WRITE =
@@ -65,6 +69,46 @@ const CONSTRAINT_LABELS: Record<AgentConstraintKey, string> = {
   technology: "技术选型",
   deployment: "部署方式",
   requirements: "项目需求",
+};
+
+const validateEvidence = async (
+  model: AgentModel,
+  query: string,
+  candidates: Citation[],
+  signal?: AbortSignal,
+): Promise<Citation[]> => {
+  if (candidates.length === 0) return candidates;
+  if (!model.validateEvidence) {
+    throw new AgentExecutionError(
+      ERROR_CODES.AGENT_INVALID_RESPONSE,
+      "资料验证不可用，未执行依赖资料的任务。",
+    );
+  }
+  const output = EvidenceValidation.safeParse(
+    await model.validateEvidence(
+      {
+        query,
+        candidates: candidates.map(({ fileName, snippet }) => ({
+          fileName,
+          snippet,
+        })),
+      },
+      signal,
+    ),
+  );
+  if (
+    !output.success ||
+    output.data.validCandidateIndices.some(
+      (index) => index >= candidates.length,
+    )
+  ) {
+    throw new AgentExecutionError(
+      ERROR_CODES.AGENT_INVALID_RESPONSE,
+      "模型返回了无效的资料验证结果。",
+    );
+  }
+  const validIndices = new Set(output.data.validCandidateIndices);
+  return candidates.filter((_, index) => validIndices.has(index));
 };
 
 const getExplicitGraphEvidenceQuery = (input: string): string | undefined => {
@@ -193,7 +237,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
   const { model, searchKnowledge, onRoute } = options;
   const route = createIntentRouter(options);
 
-  const execute = async (
+  const executeTurn = async (
     input: AgentTurn,
     {
       resume,
@@ -201,6 +245,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       deadlineAt,
       onStage,
       onTaskExecuted,
+      onToolCall,
       onTextDelta,
     }: AgentExecutionOptions = {},
   ): Promise<AgentTurnResult> => {
@@ -577,7 +622,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         let found = evidenceByQuery.get(query);
         if (!found) {
           onStage?.("searching_knowledge");
-          const fileNames = requestedSource?.names.length ? requestedSource.names : parseKnowledgeRequest(query)?.names;
+          const fileNames = requestedSource?.names ?? parseKnowledgeRequest(query)?.names;
           const lookup = AgentKnowledgeQuery.safeParse({
             projectId: turn.projectId,
             attachments: turn.attachments,
@@ -585,9 +630,29 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
             ...(fileNames?.length ? { fileNames } : {}),
           });
           try {
-            const sources = lookup.success ? await searchKnowledge?.(lookup.data, signal) : undefined;
-            found = lookup.success ? { citations: z.array(Citation).parse(sources ?? []) }
-              : { citations: [], unavailableReason: "资料名称无法识别，请使用项目中显示的文件名。" };
+            let sources: Citation[] | undefined;
+            if (lookup.success && searchKnowledge) {
+              try {
+                sources = await searchKnowledge(lookup.data, signal);
+                onToolCall?.({ tool: "searchKnowledge", success: true });
+              } catch (error) {
+                onToolCall?.({ tool: "searchKnowledge", success: false });
+                throw error;
+              }
+            }
+            found = lookup.success
+              ? {
+                  citations: await validateEvidence(
+                    model,
+                    query,
+                    z.array(Citation).parse(sources ?? []),
+                    signal,
+                  ),
+                }
+              : {
+                  citations: [],
+                  unavailableReason: "资料名称无法识别，请使用项目中显示的文件名。",
+                };
           } catch (error) {
             if (!(error instanceof AgentExecutionError) || error.code !== ERROR_CODES.AGENT_KNOWLEDGE_REQUIRED) throw error;
             found = { citations: [], unavailableReason: error.message };
@@ -622,6 +687,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       if (writesGraph) onStage?.("drafting_graph");
       let published = "";
       let sinkFailed = false;
+      let repairOutput: true | undefined;
       const performTask = async () => {
         let received = "";
         const separator = priorResults.length ? "\n\n" : "";
@@ -659,6 +725,7 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
             task,
             evidence,
             priorResults: [...priorResults],
+            ...(repairOutput ? { repairOutput } : {}),
           },
           { rename, cacheAddition: cacheAddition?.request, signal, onTextDelta: emit },
         );
@@ -672,6 +739,12 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
         } catch (error) {
           signal?.throwIfAborted();
           if (sinkFailed) throw error;
+          if (writesGraph && !repairOutput && error instanceof AgentExecutionError &&
+            (error.code === ERROR_CODES.AGENT_INVALID_RESPONSE || error.code === ERROR_CODES.AGENT_INVALID_RESULT) &&
+            (deadlineAt === undefined || deadlineAt - Date.now() >= MIN_GRAPH_RETRY_BUDGET_MS)) {
+            repairOutput = true;
+            continue;
+          }
           if (explanationPending) {
             if ((rename || cacheAddition) && task.intent === "edit_graph" && error instanceof AgentExecutionError)
               throw new AgentExecutionError(error.code, `${error.message}${EXPLANATION_PENDING}`, { cause: error });
@@ -747,6 +820,9 @@ export const createAgentEngine = (options: CreateAgentEngineOptions) => {
       suggestedQuestions: [...new Set(result.suggestedQuestions)],
     };
   };
+
+  const execute = (input: AgentTurn, options: AgentExecutionOptions = {}) =>
+    chatUsageScope.run(options.onUsage, () => executeTurn(input, options));
 
   return { execute, generateExtras };
 };

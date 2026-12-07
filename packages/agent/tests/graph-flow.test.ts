@@ -77,6 +77,39 @@ const modelFor = (intents: AgentDecision["intents"], taskOrder = intents) => {
   };
 };
 
+it("retries a malformed generated graph once before reporting the result", async () => {
+  const model = modelFor(["generate_graph"]);
+  const onTaskExecuted = vi.fn();
+  model.executeTask
+    .mockResolvedValueOnce({ text: "缺少可解析的图", graph: "invalid graph" })
+    .mockResolvedValueOnce({ text: "应用 API 已加入设计。", graph: draftGraph });
+
+  await expect(createAgentEngine({ model }).execute(
+    turn("生成架构图", { draftGraph: null, constraints: { projectGoal: "应用 API" } }),
+    { onTaskExecuted },
+  )).resolves.toMatchObject({ status: "succeeded", graph: draftGraph });
+
+  expect(model.executeTask).toHaveBeenCalledTimes(2);
+  expect(model.executeTask.mock.calls[1]?.[0]).toMatchObject({
+    task: { intent: "generate_graph" },
+    repairOutput: true,
+  });
+  expect(onTaskExecuted).toHaveBeenCalledExactlyOnceWith({ intent: "generate_graph" });
+});
+
+it("keeps the original failure when two graph responses cannot be parsed", async () => {
+  const model = modelFor(["generate_graph"]);
+  model.executeTask.mockRejectedValue(
+    new AgentExecutionError("AGENT_INVALID_RESPONSE", "模型返回了不合法的 JSON。"),
+  );
+
+  await expect(createAgentEngine({ model }).execute(
+    turn("生成架构图", { constraints: { projectGoal: "应用 API" } }),
+  )).rejects.toMatchObject({ code: "AGENT_INVALID_RESPONSE" });
+
+  expect(model.executeTask).toHaveBeenCalledTimes(2);
+});
+
 describe("Graph targets", () => {
   it.each(["解释第一版", "解释那张架构图的读写路径"])(
     "waits for a selected version before explaining a graph (%s)",

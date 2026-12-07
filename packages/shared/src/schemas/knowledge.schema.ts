@@ -19,11 +19,43 @@ export const FILE_UPLOAD_TYPES = {
   ".jpeg": { fileType: "image", mimeType: "image/jpeg" },
   ".webp": { fileType: "image", mimeType: "image/webp" },
   ".pdf": { fileType: "pdf", mimeType: "application/pdf" },
-  ".docx": { fileType: "docx", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" },
+  ".docx": {
+    fileType: "docx",
+    mimeType:
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  },
 } as const satisfies Record<string, { fileType: FileType; mimeType: string }>;
 export const FILE_UPLOAD_EXTENSIONS = Object.keys(FILE_UPLOAD_TYPES);
-export const FileUploadName = z.string().trim().min(1).max(255).regex(/^[^/\\\p{Cc}]+$/u);
+export const FileUploadName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(255)
+  .regex(/^[^/\\\p{Cc}]+$/u);
 export const FileUploadSize = Count.min(1).max(FILE_UPLOAD_MAX_BYTES);
+
+const ImageCaptionText = z.string().trim().min(1).max(500);
+
+/** 图片检索使用的客观说明。所有字段只描述图中可见内容。 */
+export const ImageCaption = z.strictObject({
+  summary: z.string().trim().min(1).max(2000),
+  visibleText: z.array(ImageCaptionText).max(50),
+  observations: z.array(ImageCaptionText).max(50),
+  uncertainties: z.array(ImageCaptionText).max(20),
+});
+export type ImageCaption = z.infer<typeof ImageCaption>;
+
+/** 模型只能选择检索结果中的候选位置，不能生成新的引用。 */
+export const EvidenceValidation = z.strictObject({
+  validCandidateIndices: z
+    .array(z.number().int().nonnegative())
+    .max(20)
+    .refine(
+      (indices) => new Set(indices).size === indices.length,
+      "候选位置不能重复",
+    ),
+});
+export type EvidenceValidation = z.infer<typeof EvidenceValidation>;
 
 /** 知识库文件完整元信息（§7.3）；项目树里用精简的 FileBrief。 */
 export const FileMeta = z.object({

@@ -9,6 +9,7 @@ import type {
   AgentTurn,
   Citation,
   RunStage,
+  Usage,
 } from "@arch-flow/shared";
 
 /** The engine validates every model response before acting on it. */
@@ -23,7 +24,10 @@ export type AgentModel = {
       turn: AgentTurn;
       decision: AgentDecision;
       clarificationAnswer?: string;
-      graphExplanationOrder: { beforeFirstWrite: boolean; afterLastWrite: boolean };
+      graphExplanationOrder: {
+        beforeFirstWrite: boolean;
+        afterLastWrite: boolean;
+      };
       repairReason?: "explain_initial" | "explain_candidate" | "create_first";
     },
     signal?: AbortSignal,
@@ -33,6 +37,13 @@ export type AgentModel = {
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void | Promise<void>,
   ) => Promise<unknown>;
+  validateEvidence?: (
+    input: {
+      query: string;
+      candidates: Array<Pick<Citation, "fileName" | "snippet">>;
+    },
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   executeTask: (
     input: {
       turn: AgentTurn;
@@ -40,6 +51,7 @@ export type AgentModel = {
       task: AgentTask;
       evidence: Citation[];
       priorResults: string[];
+      repairOutput?: true;
     },
     signal?: AbortSignal,
     onTextDelta?: (delta: string) => void | Promise<void>,
@@ -76,7 +88,9 @@ export type AgentExecutionOptions = {
   deadlineAt?: number;
   onStage?: (stage: RunStage) => void;
   onTaskExecuted?: (step: Pick<AgentTask, "intent">) => void;
+  onToolCall?: (event: { tool: "searchKnowledge"; success: boolean }) => void;
   onTextDelta?: (delta: string, replace?: true) => void | Promise<void>;
+  onUsage?: (usage: Usage) => void;
 };
 
 export class AgentExecutionError extends Error {
