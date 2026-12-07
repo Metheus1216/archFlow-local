@@ -1,9 +1,11 @@
-import { Column, Entity } from "typeorm";
+import { Column, DeleteDateColumn, Entity } from "typeorm";
 import { UuidEntity } from "./base.entity.js";
 
 /** 架构资产：保存固化的画布。 */
 @Entity({ name: "assets" })
 export class AssetEntity extends UuidEntity {
+  @DeleteDateColumn({ name: "deleted_at", type: "timestamptz", nullable: true })
+  deletedAt!: Date | null;
   @Column({ name: "project_id", type: "bigint" })
   projectId!: string;
 

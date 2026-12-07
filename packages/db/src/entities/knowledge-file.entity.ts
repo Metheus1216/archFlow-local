@@ -1,9 +1,11 @@
-import { Column, Entity } from "typeorm";
+import { Column, DeleteDateColumn, Entity } from "typeorm";
 import { UuidEntity, bigintNumberTransformer } from "./base.entity.js";
 
 /** 项目知识库文件（knowledge_base）。pdf / docx 只存储、不解析。 */
 @Entity({ name: "knowledge_base" })
 export class KnowledgeFileEntity extends UuidEntity {
+  @DeleteDateColumn({ name: "deleted_at", type: "timestamptz", nullable: true })
+  deletedAt!: Date | null;
   @Column({ name: "project_id", type: "bigint" })
   projectId!: string;
 

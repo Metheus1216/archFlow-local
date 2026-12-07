@@ -6,6 +6,7 @@ import { SingleActiveRun20261122000000 } from "./migrations/20261122000000-Singl
 import { OfficialWorkspace20261125000000 } from "./migrations/20261125000000-OfficialWorkspace.js";
 import { MessageDraftContext20261125000001 } from "./migrations/20261125000001-MessageDraftContext.js";
 import { AssetDesignNote20261130000000 } from "./migrations/20261130000000-AssetDesignNote.js";
+import { WorkspaceSoftDelete20261207000000 } from "./migrations/20261207000000-WorkspaceSoftDelete.js";
 
 /**
  * 唯一的 DataSource 构造入口：API 与迁移脚本共用，避免两处配置漂移。
@@ -23,6 +24,7 @@ export const createDataSource = (url: string): DataSource =>
       OfficialWorkspace20261125000000,
       MessageDraftContext20261125000001,
       AssetDesignNote20261130000000,
+      WorkspaceSoftDelete20261207000000,
     ],
     migrationsTableName: "migrations",
     synchronize: false,

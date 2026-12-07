@@ -1,8 +1,10 @@
-import { Column, Entity } from "typeorm";
+import { Column, DeleteDateColumn, Entity } from "typeorm";
 import { UuidEntity } from "./base.entity.js";
 
 @Entity({ name: "projects" })
 export class ProjectEntity extends UuidEntity {
+  @DeleteDateColumn({ name: "deleted_at", type: "timestamptz", nullable: true })
+  deletedAt!: Date | null;
   @Column({ name: "user_id", type: "bigint" })
   userId!: string;
 
