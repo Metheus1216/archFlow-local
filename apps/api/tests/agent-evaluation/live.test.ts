@@ -15,6 +15,7 @@ import {
 import { AgentPlan, AgentTaskResult, GraphInput, SSE_DONE, type AgentIntent, type Graph, type SendMessageInput } from "@arch-flow/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentRunService } from "../../src/modules/run/agent-run.service.js";
+import { RunMetadata } from "../../src/modules/run/run-store.js";
 import { WorkspaceCanvasService } from "../../src/modules/workspace/workspace-canvas.service.js";
 import { CASES, HISTORICAL_GRAPH, RENAME_DRAFT_GRAPH, type ExpectedPhase, type RouteEvent } from "./cases.js";
 
@@ -307,8 +308,14 @@ describe.runIf(LIVE_ENABLED)("Agent fixed cases with live Chat and PostgreSQL", 
         check(isDeepStrictEqual(state?.constraintsData, sample.constraints), "追问前修改了已确认约束");
       }
 
+      const evaluatedRun = await dataSource
+        .getRepository(RunEntity)
+        .findOneByOrFail({ uuid: runId });
+      const runMetadata = RunMetadata.parse(evaluatedRun.metadata);
       const evidence = JSON.stringify({
         id: sample.id, phase, model: modelName, runId, traceId: snapshot.traceId,
+        promptVersion: runMetadata.promptVersion,
+        promptVersions: runMetadata.promptVersions,
         status: snapshot.run.status, errorCode: snapshot.run.error?.code, errorMessage: snapshot.run.error?.message,
         route, plans, steps: executedSteps, attempts, conversationCalls, invalidResults, elapsedMs,
         versions: [startVersion, saved.draftVersion], nodes: afterGraph?.nodes.map(({ label }) => label) ?? [],
