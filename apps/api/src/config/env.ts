@@ -46,9 +46,20 @@ const EnvSchema = z.object({
   OPENAI_API_KEY: OptionalString,
   OPENAI_BASE_URL: OptionalString,
   OPENAI_MODEL: OptionalString,
+  OPENAI_CHAT_STREAM_USAGE: BooleanString,
   OPENAI_EMBEDDING_API_KEY: OptionalString,
   OPENAI_EMBEDDING_BASE_URL: OptionalString,
   OPENAI_EMBEDDING_MODEL: OptionalString,
+  OPENAI_EMBEDDING_REQUEST_DIMENSIONS: BooleanString,
+  OPENAI_EMBEDDING_TIMEOUT_MS: OptionalString.pipe(
+    z.coerce.number<string>().int().positive().max(120_000).optional(),
+  ),
+  OPENAI_VISION_API_KEY: OptionalString,
+  OPENAI_VISION_BASE_URL: OptionalString,
+  OPENAI_VISION_MODEL: OptionalString,
+  OPENAI_VISION_TIMEOUT_MS: OptionalString.pipe(
+    z.coerce.number<string>().int().positive().max(120_000).optional(),
+  ),
 }).superRefine((env, context) => {
   if (env.NODE_ENV === "production" && !env.JWT_SECRET) {
     context.addIssue({ code: "custom", path: ["JWT_SECRET"], message: "生产环境必须配置 JWT_SECRET" });

@@ -22,9 +22,16 @@ const SQL_SCOPE = `
   FROM projects AS p
   JOIN documents_chunks AS d ON d.project_id = p.id
   JOIN knowledge_base AS f ON f.id = d.knowledge_id AND f.project_id = p.id
-  WHERE p.uuid = $1 AND f.status = 'ready' AND f.file_type IN ('text', 'image')
+  WHERE p.uuid = $1 AND p.deleted_at IS NULL AND f.deleted_at IS NULL
+    AND f.status = 'ready' AND f.file_type IN ('text', 'image')
     AND ($2::uuid[] = '{}'::uuid[] OR f.uuid = ANY($2::uuid[]))`;
-const ProjectFile = z.object({ id: z.uuid(), name: z.string(), status: FileStatus, fileType: FileType });
+const ProjectFile = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  status: FileStatus,
+  fileType: FileType,
+  indexed: z.boolean(),
+});
 
 const fold = (value: string) => value.normalize("NFKC").toLowerCase();
 const unavailable = (message: string) => new AgentExecutionError(ERROR_CODES.AGENT_KNOWLEDGE_REQUIRED, message);
@@ -32,9 +39,10 @@ const unavailable = (message: string) => new AgentExecutionError(ERROR_CODES.AGE
 const narrowToFiles = async (dataSource: DataSource, projectId: string, fileIds: string[], fileNames: string[]) => {
   if (fileNames.length === 0 && fileIds.length === 0) return [];
   const rows: unknown = await dataSource.query(`
-    SELECT f.uuid AS id, f.file_name AS name, f.status, f.file_type AS "fileType"
+    SELECT f.uuid AS id, f.file_name AS name, f.status, f.file_type AS "fileType",
+      EXISTS (SELECT 1 FROM documents_chunks d WHERE d.knowledge_id = f.id AND d.project_id = p.id) AS indexed
     FROM projects p JOIN knowledge_base f ON f.project_id = p.id
-    WHERE p.uuid = $1
+    WHERE p.uuid = $1 AND p.deleted_at IS NULL AND f.deleted_at IS NULL
       AND ($2::uuid[] = '{}'::uuid[] OR f.uuid = ANY($2::uuid[]))
   `, [projectId, fileIds]);
   const files = z.array(ProjectFile).parse(rows);
@@ -54,7 +62,8 @@ const narrowToFiles = async (dataSource: DataSource, projectId: string, fileIds:
     if (file.status === "processing") throw unavailable(`「${file.name}」正在解析，请完成后再试。`);
     if (file.status === "failed") throw unavailable(`「${file.name}」解析失败，暂时没有可引用的原文。`);
     if (file.status === "stored") throw unavailable(`「${file.name}」仅存储，没有可引用的解析结果。`);
-    if (file.fileType === "image") throw unavailable(`「${file.name}」已完成图片读取，暂时没有可引用的文本。`);
+    if (file.fileType === "image" && !file.indexed)
+      throw unavailable(`「${file.name}」已完成图片读取，暂时没有可引用的文本。`);
   }
   return selected.map(({ id }) => id);
 };

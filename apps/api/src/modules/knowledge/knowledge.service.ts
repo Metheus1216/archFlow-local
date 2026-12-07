@@ -1,15 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
 import { addAbortSignal } from "node:stream";
-import { AgentExecutionError, type AgentEmbedding } from "@arch-flow/agent";
+import { AgentExecutionError, type AgentEmbedding, type AgentImageCaptioner } from "@arch-flow/agent";
 import { DocumentChunkEntity, KnowledgeFileEntity, ProjectEntity } from "@arch-flow/db";
 import {
   ERROR_CODES, FILE_UPLOAD_MAX_BYTES, FILE_UPLOAD_TYPES, FileMeta, FileStatusResult,
   type FileIdsQuery, type FileListQuery,
 } from "@arch-flow/shared";
 import { HttpException, Inject, Injectable, Logger, type OnApplicationBootstrap, type OnModuleDestroy } from "@nestjs/common";
-import sharp from "sharp";
-import { In } from "typeorm";
+import { In, IsNull } from "typeorm";
 import { z } from "zod";
 import { apiError } from "../../common/api-response.js";
 import { DatabaseService } from "../../database/database.service.js";
@@ -17,13 +16,18 @@ import { StorageService } from "../../infra/storage.service.js";
 import { paginateWorkspaceRows } from "../workspace/workspace-pagination.js";
 import { getWorkspaceProject } from "../workspace/workspace.service.js";
 import { KNOWLEDGE_EMBEDDING, serializeKnowledgeVector } from "./knowledge-embedding.js";
+import {
+  captionKnowledgeImage,
+  KnowledgeImageError,
+  KNOWLEDGE_VISION,
+  validateKnowledgeImage,
+} from "./knowledge-vision.js";
 
 const INDEX_INTERVAL_MS = 5_000;
 const INDEX_TIMEOUT_MS = 5 * 60_000;
 const CHUNK_LENGTH = 1200;
 const CHUNK_OVERLAP = 160;
 const EMBED_BATCH_SIZE = 16;
-const IMAGE_PIXEL_LIMIT = 40_000_000;
 const FILE_MISSING = "项目资料不存在。";
 
 const toFile = (row: KnowledgeFileEntity) => FileMeta.parse({
@@ -66,6 +70,7 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
     private readonly database: DatabaseService,
     private readonly storage: StorageService,
     @Inject(KNOWLEDGE_EMBEDDING) private readonly embed: AgentEmbedding | null,
+    @Inject(KNOWLEDGE_VISION) private readonly captionImage: AgentImageCaptioner | null,
   ) {}
 
   upload = async (ownerId: string, projectId: string, name: string, bytes: Buffer) => {
@@ -92,6 +97,7 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
         const incoming = name.normalize("NFKC");
         if (await manager.getRepository(KnowledgeFileEntity).createQueryBuilder("file")
           .where("file.project_id = :projectId", { projectId: project.id })
+          .andWhere("file.deleted_at IS NULL")
           .andWhere("lower(normalize(file.file_name, NFKC)) = lower(:incoming)", { incoming })
           .getExists()) {
           throw apiError(409, ERROR_CODES.FILE_NAME_CONFLICT, "项目已有同名文件，请改名后上传。");
@@ -109,6 +115,7 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
       }
       saved = committed;
     }
+    if (saved.deletedAt) throw apiError(404, ERROR_CODES.FILE_NOT_FOUND, FILE_MISSING);
     if (saved.status === "processing") this.schedule();
     return toFile(saved);
   };
@@ -127,7 +134,7 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
     const manager = this.database.dataSource.manager;
     const project = await getWorkspaceProject(manager, ownerId, projectId);
     const uuids = query.ids.filter((id) => z.uuid().safeParse(id).success);
-    const files = await manager.findBy(KnowledgeFileEntity, { projectId: project.id, uuid: In(uuids) });
+    const files = await manager.findBy(KnowledgeFileEntity, { projectId: project.id, uuid: In(uuids), deletedAt: IsNull() });
     return FileStatusResult.parse({ items: files.map(({ uuid, status, errorMessage }) => ({ id: uuid, status, errorMessage })) });
   };
 
@@ -136,6 +143,7 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
     const file = await this.database.dataSource.getRepository(KnowledgeFileEntity).createQueryBuilder("file")
       .innerJoin(ProjectEntity, "project", "project.id = file.project_id")
       .where("project.user_id = :ownerId AND file.uuid = :fileId", { ownerId, fileId })
+      .andWhere("project.deleted_at IS NULL AND file.deleted_at IS NULL")
       .getOne();
     if (!file) throw apiError(404, ERROR_CODES.FILE_NOT_FOUND, FILE_MISSING);
     return toFile(file);
@@ -155,7 +163,10 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
 
   private reconcileUpload = async (uuid: string, objectKey: string) => {
     try {
-      const file = await this.database.dataSource.manager.findOneBy(KnowledgeFileEntity, { uuid });
+      const file = await this.database.dataSource.manager.findOne(KnowledgeFileEntity, {
+        where: { uuid },
+        withDeleted: true,
+      });
       if (file) return file;
       await this.storage.client.removeObject(this.storage.bucket, objectKey);
     } catch {
@@ -173,10 +184,15 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
     try {
       const repository = this.database.dataSource.getRepository(KnowledgeFileEntity);
       while (!this.shutdown.signal.aborted) {
-        const file = await repository.findOne({
-          where: { status: "processing", fileType: In(this.embed ? ["text", "image"] : ["image"]) },
-          order: { id: "ASC" },
-        });
+        const file = await repository.createQueryBuilder("file")
+          .innerJoin(ProjectEntity, "project", "project.id = file.project_id")
+          .where("file.status = 'processing'")
+          .andWhere("file.file_type IN (:...fileTypes)", {
+            fileTypes: this.embed ? ["text", "image"] : ["image"],
+          })
+          .andWhere("file.deleted_at IS NULL AND project.deleted_at IS NULL")
+          .orderBy("file.id", "ASC")
+          .getOne();
         if (!file) break;
         await this.indexFile(file);
       }
@@ -205,14 +221,35 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
     const manager = this.database.dataSource.manager;
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(INDEX_TIMEOUT_MS)]);
     try {
+      const available = await manager.getRepository(KnowledgeFileEntity).createQueryBuilder("file")
+        .innerJoin(ProjectEntity, "project", "project.id = file.project_id")
+        .where("file.id = :fileId", { fileId: file.id })
+        .andWhere("file.deleted_at IS NULL AND project.deleted_at IS NULL")
+        .getExists();
+      if (!available) return;
       await manager.delete(DocumentChunkEntity, { knowledgeId: file.id });
       const bytes = await this.readObject(file, signal);
       if (file.fileType === "image") {
-        try {
-          const { format, width, height } = await sharp(bytes, { limitInputPixels: IMAGE_PIXEL_LIMIT }).metadata();
-          if (!width || !height || file.mimeType !== `image/${format}`) throw new Error();
-        } catch {
-          throw new FileIndexError("图片内容损坏或与扩展名不一致，请重新上传。");
+        const captionImage = this.captionImage;
+        const embed = this.embed;
+        if (captionImage && embed) {
+          const chunk = await captionKnowledgeImage({
+            bytes,
+            mimeType: file.mimeType,
+            fileName: file.fileName,
+            captioner: captionImage,
+            embed,
+            signal,
+          });
+          await manager.insert(DocumentChunkEntity, {
+            projectId: file.projectId,
+            knowledgeId: file.id,
+            content: chunk.content,
+            embedding: serializeKnowledgeVector(chunk.vector),
+            metadata: { kind: "image_caption", caption: chunk.caption },
+          });
+        } else {
+          await validateKnowledgeImage(bytes, file.mimeType);
         }
       } else {
         const embed = this.embed;
@@ -238,15 +275,37 @@ export class KnowledgeService implements OnApplicationBootstrap, OnModuleDestroy
         }
       }
       signal.throwIfAborted();
-      await manager.update(KnowledgeFileEntity, { id: file.id, status: "processing" }, { status: "ready", errorMessage: null });
+      await this.database.dataSource.transaction(async (transaction) => {
+        const project = await transaction.findOne(ProjectEntity, {
+          where: { id: file.projectId },
+          lock: { mode: "pessimistic_read" },
+        });
+        const current = project && await transaction.findOne(KnowledgeFileEntity, {
+          where: { id: file.id, projectId: project.id, status: "processing" },
+          lock: { mode: "pessimistic_write" },
+        });
+        if (!project || !current) {
+          await transaction.delete(DocumentChunkEntity, { knowledgeId: file.id });
+          return;
+        }
+        await transaction.update(KnowledgeFileEntity, {
+          id: file.id,
+          status: "processing",
+          deletedAt: IsNull(),
+        }, { status: "ready", errorMessage: null });
+      });
     } catch (error) {
       if (this.shutdown.signal.aborted) return;
-      const errorMessage = error instanceof FileIndexError || error instanceof AgentExecutionError
+      const errorMessage = error instanceof FileIndexError || error instanceof KnowledgeImageError || error instanceof AgentExecutionError
         ? error.message
         : signal.aborted ? "资料解析超时，请拆分文件后再试。" : "资料解析失败，请检查文件或向量服务。";
       await this.database.dataSource.transaction(async (transaction) => {
         await transaction.delete(DocumentChunkEntity, { knowledgeId: file.id });
-        await transaction.update(KnowledgeFileEntity, { id: file.id, status: "processing" }, { status: "failed", errorMessage });
+        await transaction.update(KnowledgeFileEntity, {
+          id: file.id,
+          status: "processing",
+          deletedAt: IsNull(),
+        }, { status: "failed", errorMessage });
       });
       this.logger.warn(`资料解析失败 fileId=${file.uuid}`);
     }

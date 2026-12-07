@@ -12,6 +12,10 @@ export const createConfiguredEmbedding = () => {
     apiKey,
     baseURL: env.OPENAI_EMBEDDING_BASE_URL ?? env.OPENAI_BASE_URL,
     model: env.OPENAI_EMBEDDING_MODEL,
+    dimensions: env.OPENAI_EMBEDDING_REQUEST_DIMENSIONS
+      ? KNOWLEDGE_EMBEDDING_DIMENSIONS
+      : undefined,
+    timeoutMs: env.OPENAI_EMBEDDING_TIMEOUT_MS,
   });
 };
 
