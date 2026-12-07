@@ -1,5 +1,6 @@
 import type { AccessTokenResult, AuthResult, FieldError, LoginInput, RegisterInput, User } from "@arch-flow/shared";
 import { ERROR_CODES } from "@arch-flow/shared/constants/error-codes";
+import { CONFIGURED_API_BASE_URL, DEFAULT_FORMAL_API_URL, MOCK_API_ENABLED } from "./api-mode";
 
 export class ApiError extends Error {
   code: string;
@@ -109,10 +110,9 @@ const readFormalApiOrigin = (baseUrl: string) => {
   return url.origin;
 };
 
-const CONFIGURED_API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-const FORMAL_API_ORIGIN = CONFIGURED_API_BASE_URL
-  ? readFormalApiOrigin(CONFIGURED_API_BASE_URL)
-  : null;
+const FORMAL_API_ORIGIN = MOCK_API_ENABLED
+  ? null
+  : readFormalApiOrigin(CONFIGURED_API_BASE_URL || DEFAULT_FORMAL_API_URL);
 export const FORMAL_API_ENABLED = FORMAL_API_ORIGIN !== null;
 const API_ROOT = FORMAL_API_ENABLED ? FORMAL_ROOT : MOCK_ROOT;
 const AUTH_ROOT = `${API_ROOT}auth/`;
