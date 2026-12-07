@@ -1,6 +1,10 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
-import { createAgentEngine, type AgentModel } from "@arch-flow/agent";
+import {
+  AGENT_PROMPT_VERSION,
+  createAgentEngine,
+  type AgentModel,
+} from "@arch-flow/agent";
 import {
   AgentStateEntity,
   ConversationEntity,
@@ -23,6 +27,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AgentRunService } from "../src/modules/run/agent-run.service.js";
 import { createKnowledgeSearch } from "../src/modules/run/knowledge-search.js";
 import { RunEvents } from "../src/modules/run/run-events.js";
+import { RunMetadata } from "../src/modules/run/run-store.js";
 
 const testUrl = process.env.ARCHFLOW_TEST_DATABASE_URL;
 
@@ -121,8 +126,16 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
   const BACKUP_QUESTION = "如何备份订单库？";
   const ADD_CACHE_REQUEST =
     "新增名为 Redis 的缓存节点，只加一条从订单服务到 Redis 的连线。原有节点和连线不变。";
-  const cacheNode = { id: "redis-cache", type: "cache" as const, label: "Redis" };
-  const cacheEdge = { id: "orders-service-redis", source: "api", target: cacheNode.id };
+  const cacheNode = {
+    id: "redis-cache",
+    type: "cache" as const,
+    label: "Redis",
+  };
+  const cacheEdge = {
+    id: "orders-service-redis",
+    source: "api",
+    target: cacheNode.id,
+  };
   const cachePatch: GraphPatch = {
     upsertNodes: [cacheNode],
     removeNodeIds: [],
@@ -301,7 +314,12 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     const message = { content: "只把订单库改名为主订单库" };
     const key = randomUUID();
     const { service, engine, execute, executeTask } = createRenameService();
-    const run = await service.accept(owner.uuid, conversation.uuid, message, key);
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      message,
+      key,
+    );
     const events = await executeWithStream(service, owner.uuid, run.id);
     const snapshot = await service.snapshot(owner.uuid, run.id);
     expect(snapshot).toMatchObject({
@@ -314,18 +332,32 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     });
     const assistant = await dataSource
       .getRepository(MessageEntity)
-      .findOneByOrFail({ uuid: run.assistantMessageId, conversationId: conversation.id });
+      .findOneByOrFail({
+        uuid: run.assistantMessageId,
+        conversationId: conversation.id,
+      });
     expect(assistant.graphSnapshot).toEqual(renamedGraph);
     expect(assistant.content).toBe(snapshot.message.content);
-    const graphFrame = { type: "graph", graph: assistant.graphSnapshot, replace: true };
+    const graphFrame = {
+      type: "graph",
+      graph: assistant.graphSnapshot,
+      replace: true,
+    };
     const frames = events.map(({ frame }) => frame);
     expect(
-      frames.filter((frame) => typeof frame !== "string" && frame.type === "graph"),
+      frames.filter(
+        (frame) => typeof frame !== "string" && frame.type === "graph",
+      ),
     ).toEqual([graphFrame]);
     expect(frames.at(-1)).toBe(SSE_DONE);
 
     const restarted = new AgentRunService({ dataSource }, engine);
-    const duplicate = await restarted.accept(owner.uuid, conversation.uuid, message, key);
+    const duplicate = await restarted.accept(
+      owner.uuid,
+      conversation.uuid,
+      message,
+      key,
+    );
     expect(duplicate).toEqual(snapshot.run);
     const replayed = await restarted.snapshot(owner.uuid, duplicate.id);
     const reconnect = restarted.events.subscribe(
@@ -344,13 +376,21 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
         replace: true,
       },
       graphFrame,
-      { type: "done", assistantMessageId: run.assistantMessageId, finishReason: "stop" },
+      {
+        type: "done",
+        assistantMessageId: run.assistantMessageId,
+        finishReason: "stop",
+      },
       SSE_DONE,
     ]);
     await restarted.execute(owner.uuid, duplicate.id);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(executeTask).not.toHaveBeenCalled();
-    expect(await readDraft()).toEqual({ draftVersion: 5, graph: renamedGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 5,
+      graph: renamedGraph,
+      layout,
+    });
     await waitForEditExtras(service, owner.uuid, run.id);
   });
 
@@ -380,7 +420,11 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
         content: expect.stringContaining("草稿第 5 版"),
       },
     });
-    expect(await readDraft()).toEqual({ draftVersion: 5, graph: expectedGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 5,
+      graph: expectedGraph,
+      layout,
+    });
     expect(
       events
         .map(({ frame }) => frame)
@@ -404,7 +448,8 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       nodes: [...duplicateSourceGraph.nodes, cacheNode],
       edges: [...duplicateSourceGraph.edges, cacheEdge],
     };
-    const { owner, conversation, readDraft } = await seedDraft(duplicateSourceGraph);
+    const { owner, conversation, readDraft } =
+      await seedDraft(duplicateSourceGraph);
     const explanationGraphs: (Graph | null | undefined)[] = [];
     const model = {
       classify: vi.fn<AgentModel["classify"]>().mockResolvedValue({
@@ -416,18 +461,23 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       }),
       resolveClarification: vi.fn<AgentModel["resolveClarification"]>(),
       plan: vi.fn<AgentModel["plan"]>().mockResolvedValue({
-        tasks: (["explain_graph", "edit_graph", "explain_graph"] as const).map((intent) => ({
-          intent,
-          instruction: intent,
-          requiresKnowledge: false,
-        })),
+        tasks: (["explain_graph", "edit_graph", "explain_graph"] as const).map(
+          (intent) => ({
+            intent,
+            instruction: intent,
+            requiresKnowledge: false,
+          }),
+        ),
       }),
       executeConversation: vi.fn<AgentModel["executeConversation"]>(),
-      executeTask: vi.fn<AgentModel["executeTask"]>().mockImplementation(async ({ turn, task }) => {
-        if (task.intent === "edit_graph") return { text: "已新增 Redis。", patch: cachePatch };
-        explanationGraphs.push(turn.draftGraph);
-        return { text: task.instruction };
-      }),
+      executeTask: vi
+        .fn<AgentModel["executeTask"]>()
+        .mockImplementation(async ({ turn, task }) => {
+          if (task.intent === "edit_graph")
+            return { text: "已新增 Redis。", patch: cachePatch };
+          explanationGraphs.push(turn.draftGraph);
+          return { text: task.instruction };
+        }),
       generateExtras: vi.fn<AgentModel["generateExtras"]>().mockResolvedValue({
         title: null,
         suggestedQuestions: [BACKUP_QUESTION],
@@ -453,8 +503,11 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       message: { graphSnapshot: null },
       interrupt: { payload: { question: expect.stringContaining("多个节点") } },
     });
-    if (!firstInterruptId) throw new Error("expected a duplicate-source clarification");
-    const persistedRun = await dataSource.getRepository(RunEntity).findOneByOrFail({ uuid: run.id });
+    if (!firstInterruptId)
+      throw new Error("expected a duplicate-source clarification");
+    const persistedRun = await dataSource
+      .getRepository(RunEntity)
+      .findOneByOrFail({ uuid: run.id });
     expect(persistedRun.metadata).toMatchObject({
       checkpoint: {
         cacheAddition: {
@@ -494,17 +547,23 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       },
     });
     expect(explanationGraphs).toEqual([duplicateSourceGraph, expectedGraph]);
-    expect(model.executeTask.mock.calls.map(([{ task }]) => task.intent)).toEqual([
-      "explain_graph",
-      "edit_graph",
-      "explain_graph",
-    ]);
-    expect(await readDraft()).toEqual({ draftVersion: 5, graph: expectedGraph, layout });
-    expect(events.map(({ frame }) => frame).filter((frame) =>
-      typeof frame !== "string" && frame.type === "graph",
-    )).toEqual([{ type: "graph", graph: expectedGraph, replace: true }]);
+    expect(
+      model.executeTask.mock.calls.map(([{ task }]) => task.intent),
+    ).toEqual(["explain_graph", "edit_graph", "explain_graph"]);
+    expect(await readDraft()).toEqual({
+      draftVersion: 5,
+      graph: expectedGraph,
+      layout,
+    });
+    expect(
+      events
+        .map(({ frame }) => frame)
+        .filter((frame) => typeof frame !== "string" && frame.type === "graph"),
+    ).toEqual([{ type: "graph", graph: expectedGraph, replace: true }]);
     expect(events.at(-1)?.frame).toBe(SSE_DONE);
-    const completedRun = await dataSource.getRepository(RunEntity).findOneByOrFail({ uuid: run.id });
+    const completedRun = await dataSource
+      .getRepository(RunEntity)
+      .findOneByOrFail({ uuid: run.id });
     expect(completedRun.metadata).not.toHaveProperty("checkpoint");
     expect(completedRun.metadata).toMatchObject({
       usedInterrupts: { [firstInterruptId]: expect.any(String) },
@@ -512,7 +571,9 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     await waitForEditExtras(service, owner.uuid, run.id);
 
     const originalTime = Date.now();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(originalTime + 11 * 60_000);
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(originalTime + 11 * 60_000);
     try {
       const persistedSnapshot = await service.snapshot(owner.uuid, run.id);
       const replay = service.events.subscribe(
@@ -522,7 +583,10 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
         () => undefined,
       );
       replay.unsubscribe();
-      expect(replay.backlog[0]?.frame).toMatchObject({ type: "run-start", runId: run.id });
+      expect(replay.backlog[0]?.frame).toMatchObject({
+        type: "run-start",
+        runId: run.id,
+      });
       expect(replay.backlog.map(({ frame }) => frame)).toContainEqual({
         type: "graph",
         graph: expectedGraph,
@@ -561,14 +625,24 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       draftVersion: 4,
       message: { graphSnapshot: null },
     });
-    expect(await readDraft()).toEqual({ draftVersion: 4, graph: initialGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 4,
+      graph: initialGraph,
+      layout,
+    });
     const frames = events.map(({ frame }) => frame);
     expect(
-      frames.some((frame) => typeof frame !== "string" && frame.type === "graph"),
+      frames.some(
+        (frame) => typeof frame !== "string" && frame.type === "graph",
+      ),
     ).toBe(false);
     expect(frames.slice(-3)).toEqual([
       expect.objectContaining({ type: "error", code: "GRAPH_INVALID" }),
-      { type: "done", assistantMessageId: run.assistantMessageId, finishReason: "error" },
+      {
+        type: "done",
+        assistantMessageId: run.assistantMessageId,
+        finishReason: "error",
+      },
       SSE_DONE,
     ]);
     expect(executeTask).toHaveBeenCalledTimes(1);
@@ -578,7 +652,12 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     const { owner, conversation, readDraft } = await seedDraft(renamedGraph);
     const message = { content: "只把主订单库改名为主订单库" };
     const { service, executeTask } = createRenameService();
-    const run = await service.accept(owner.uuid, conversation.uuid, message, randomUUID());
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      message,
+      randomUUID(),
+    );
     const events = await executeWithStream(service, owner.uuid, run.id);
     const snapshot = await service.snapshot(owner.uuid, run.id);
     expect(snapshot).toMatchObject({
@@ -587,11 +666,17 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       message: { graphSnapshot: null },
     });
     expect(
-      events.some(({ frame }) => typeof frame !== "string" && frame.type === "graph"),
+      events.some(
+        ({ frame }) => typeof frame !== "string" && frame.type === "graph",
+      ),
     ).toBe(false);
     expect(events.at(-1)?.frame).toBe(SSE_DONE);
     expect(executeTask).not.toHaveBeenCalled();
-    expect(await readDraft()).toEqual({ draftVersion: 4, graph: renamedGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 4,
+      graph: renamedGraph,
+      layout,
+    });
     await waitForEditExtras(service, owner.uuid, run.id);
   });
 
@@ -632,8 +717,14 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     await service.execute(owner.uuid, run.id);
     const reasked = await service.snapshot(owner.uuid, run.id);
     expect(reasked).toMatchObject(waitingForName);
-    expect(reasked.interrupt?.interruptId).not.toBe(first.interrupt?.interruptId);
-    expect(await readDraft()).toEqual({ draftVersion: 4, graph: initialGraph, layout });
+    expect(reasked.interrupt?.interruptId).not.toBe(
+      first.interrupt?.interruptId,
+    );
+    expect(await readDraft()).toEqual({
+      draftVersion: 4,
+      graph: initialGraph,
+      layout,
+    });
 
     const corrected = await service.accept(
       owner.uuid,
@@ -649,14 +740,19 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       draftVersion: 5,
       interrupt: null,
     });
-    expect(await readDraft()).toEqual({ draftVersion: 5, graph: renamedGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 5,
+      graph: renamedGraph,
+      layout,
+    });
     expect(executeTask).not.toHaveBeenCalled();
     await waitForEditExtras(service, owner.uuid, run.id);
   });
 
   it("cancels a scoped rename after its candidate is ready and before commit", async () => {
     const { owner, conversation, readDraft } = await seedDraft(initialGraph);
-    const { service, execute, executeTurn, executeTask } = createRenameService();
+    const { service, execute, executeTurn, executeTask } =
+      createRenameService();
     let notifyCandidate: (candidate: AgentTurnResult) => void = () => undefined;
     const candidateReady = new Promise<AgentTurnResult>((resolve) => {
       notifyCandidate = resolve;
@@ -699,13 +795,23 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     });
     expect(snapshot.message.content).not.toContain("已保存到画布");
     expect(
-      events.some(({ frame }) => typeof frame !== "string" && frame.type === "graph"),
+      events.some(
+        ({ frame }) => typeof frame !== "string" && frame.type === "graph",
+      ),
     ).toBe(false);
     expect(events.slice(-2).map(({ frame }) => frame)).toEqual([
-      { type: "done", assistantMessageId: run.assistantMessageId, finishReason: "canceled" },
+      {
+        type: "done",
+        assistantMessageId: run.assistantMessageId,
+        finishReason: "canceled",
+      },
       SSE_DONE,
     ]);
-    expect(await readDraft()).toEqual({ draftVersion: 4, graph: initialGraph, layout });
+    expect(await readDraft()).toEqual({
+      draftVersion: 4,
+      graph: initialGraph,
+      layout,
+    });
     expect(executeTask).not.toHaveBeenCalled();
   });
 
@@ -781,6 +887,7 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     expect(waiting.interrupt).not.toBeNull();
     expect(generateExtras).not.toHaveBeenCalled();
     const interruptId = waiting.interrupt?.interruptId ?? "";
+    const resumedAt = Date.now();
     const resumed = await service.accept(
       owner.uuid,
       conversation.uuid,
@@ -793,6 +900,17 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       assistantMessageId: first.assistantMessageId,
       status: "queued",
     });
+    const queuedRun = await dataSource
+      .getRepository(RunEntity)
+      .findOneByOrFail({ uuid: first.id });
+    const queuedMetadata = RunMetadata.parse(queuedRun.metadata);
+    const queuedAt = queuedMetadata.queuedAt;
+    expect(queuedAt).toBeDefined();
+    expect(Date.parse(queuedAt ?? "")).toBeGreaterThanOrEqual(resumedAt);
+    expect(queuedMetadata).toMatchObject({
+      promptVersion: AGENT_PROMPT_VERSION,
+      promptVersions: [AGENT_PROMPT_VERSION],
+    });
     execute.mockResolvedValue({
       status: "succeeded",
       graph,
@@ -801,6 +919,15 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       text: "生成完成",
     });
     await service.execute(owner.uuid, first.id);
+    const completedRun = await dataSource
+      .getRepository(RunEntity)
+      .findOneByOrFail({ uuid: first.id });
+    const completedMetadata = RunMetadata.parse(completedRun.metadata);
+    expect(completedMetadata.queuedAt).toBeUndefined();
+    expect(completedMetadata).toMatchObject({
+      promptVersion: AGENT_PROMPT_VERSION,
+      promptVersions: [AGENT_PROMPT_VERSION],
+    });
     const replayed = await service.resume(
       owner.uuid,
       first.id,
@@ -829,7 +956,8 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
   it("confirms the saved draft in the final reply and replays it after buffer loss", async () => {
     const { owner, conversation } = await createConversation();
     const proposal = "客户端请求进入应用服务。\n\n画布尚未保存。";
-    const committed = "客户端请求进入应用服务。\n\n已保存到画布（草稿第 1 版）。";
+    const committed =
+      "客户端请求进入应用服务。\n\n已保存到画布（草稿第 1 版）。";
     const result: AgentTurnResult = {
       status: "succeeded",
       graph,
@@ -842,28 +970,55 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       await options?.onTextDelta?.(proposal);
       return result;
     });
-    const run = await service.accept(owner.uuid, conversation.uuid, { content: "画图" }, randomUUID());
+    const run = await service.accept(
+      owner.uuid,
+      conversation.uuid,
+      { content: "画图" },
+      randomUUID(),
+    );
     await service.execute(owner.uuid, run.id);
     const snapshot = await service.snapshot(owner.uuid, run.id);
-    expect(snapshot.message).toMatchObject({ content: committed, graphSnapshot: graph });
-    expect(await dataSource.getRepository(ConversationEntity).findOneByOrFail({ id: conversation.id })).toMatchObject({
+    expect(snapshot.message).toMatchObject({
+      content: committed,
+      graphSnapshot: graph,
+    });
+    expect(
+      await dataSource
+        .getRepository(ConversationEntity)
+        .findOneByOrFail({ id: conversation.id }),
+    ).toMatchObject({
       draftVersion: 1,
       currentDraftGraph: graph,
     });
 
     const replayFrames = (events: RunEvents) => {
-      const subscription = events.subscribe(snapshot, randomUUID(), undefined, () => undefined);
+      const subscription = events.subscribe(
+        snapshot,
+        randomUUID(),
+        undefined,
+        () => undefined,
+      );
       subscription.unsubscribe();
       return subscription.backlog.map(({ frame }) => frame);
     };
-    const liveText = replayFrames(service.events).filter((frame) =>
-      typeof frame !== "string" && frame.type === "text-delta",
+    const liveText = replayFrames(service.events).filter(
+      (frame) => typeof frame !== "string" && frame.type === "text-delta",
     );
-    expect(liveText).toMatchObject([{ content: proposal }, { content: committed, replace: true }]);
-    expect(replayFrames(new RunEvents())).toEqual(expect.arrayContaining([
-      { type: "text-delta", messageId: run.assistantMessageId, content: committed, replace: true },
-      { type: "graph", graph, replace: true },
-    ]));
+    expect(liveText).toMatchObject([
+      { content: proposal },
+      { content: committed, replace: true },
+    ]);
+    expect(replayFrames(new RunEvents())).toEqual(
+      expect.arrayContaining([
+        {
+          type: "text-delta",
+          messageId: run.assistantMessageId,
+          content: committed,
+          replace: true,
+        },
+        { type: "graph", graph, replace: true },
+      ]),
+    );
   });
 
   it("keeps a newer draft when the current run finishes against a stale version", async () => {
@@ -903,7 +1058,10 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
     expect(await service.snapshot(owner.uuid, run.id)).toMatchObject({
       run: {
         status: "failed",
-        error: { code: "DRAFT_VERSION_CONFLICT", message: expect.stringContaining("本次改动未保存") },
+        error: {
+          code: "DRAFT_VERSION_CONFLICT",
+          message: expect.stringContaining("本次改动未保存"),
+        },
       },
       message: { content: "这轮生成了应用服务节点。", graphSnapshot: null },
     });
@@ -972,25 +1130,25 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
       projectId: string,
       fileName: string,
       status: string,
+      fileType = "text",
+      withChunk = true,
     ) => {
-      const file = await dataSource
-        .getRepository(KnowledgeFileEntity)
-        .save({
-          projectId,
-          fileName,
-          status,
-          fileType: "text",
-          mimeType: "text/plain",
-          fileUrl: `file/${fileName}`,
-        });
-      await dataSource
-        .getRepository(DocumentChunkEntity)
-        .save({
+      const file = await dataSource.getRepository(KnowledgeFileEntity).save({
+        projectId,
+        fileName,
+        status,
+        fileType,
+        mimeType: fileType === "image" ? "image/png" : "text/plain",
+        fileUrl: `file/${fileName}`,
+      });
+      if (withChunk) {
+        await dataSource.getRepository(DocumentChunkEntity).save({
           projectId,
           knowledgeId: file.id,
           content: fileName,
           embedding: JSON.stringify(vector),
         });
+      }
       return file;
     };
     const visible = await addChunk(project.id, "可检索.md", "ready");
@@ -1018,5 +1176,39 @@ describe.runIf(Boolean(testUrl))("Agent runtime with PostgreSQL", () => {
         query: "项目需求",
       }),
     ).resolves.toEqual([]);
+    const indexedImage = await addChunk(
+      project.id,
+      "架构图.png",
+      "ready",
+      "image",
+    );
+    const legacyImage = await addChunk(
+      project.id,
+      "旧图片.png",
+      "ready",
+      "image",
+      false,
+    );
+    await expect(
+      search({
+        projectId: project.uuid,
+        attachments: [indexedImage.uuid],
+        query: "架构图",
+      }),
+    ).resolves.toEqual([
+      {
+        fileId: indexedImage.uuid,
+        fileName: "架构图.png",
+        snippet: "架构图.png",
+        score: 1,
+      },
+    ]);
+    await expect(
+      search({
+        projectId: project.uuid,
+        attachments: [legacyImage.uuid],
+        query: "旧图片",
+      }),
+    ).rejects.toThrow("「旧图片.png」已完成图片读取，暂时没有可引用的文本。");
   });
 });

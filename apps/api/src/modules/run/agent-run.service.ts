@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   HttpException,
+  Optional,
   type OnApplicationBootstrap,
   type OnModuleDestroy,
 } from "@nestjs/common";
@@ -36,6 +37,7 @@ import {
   MessageMetadata,
   RunAccepted,
   SendMessageInput,
+  Usage,
   runStreamUrl,
   type AgentResume,
   type CardAnswer,
@@ -44,19 +46,28 @@ import {
 } from "@arch-flow/shared";
 import { type EntityManager, In } from "typeorm";
 import { DatabaseService } from "../../database/database.service.js";
+import {
+  ObservabilityService,
+  type RunTelemetryIdentity,
+} from "../../observability/observability.service.js";
 import { RESULT_FRAME_LIMIT, RunEvents } from "./run-events.js";
+import { expireRun, finishRun, type TerminalRunStatus } from "./run-lifecycle.js";
 import {
   RUN_ACTIVE_STATUSES,
   RunMetadata,
   getOwnedConversation,
   getRunMessages,
   resourceId,
+  recordPromptVersion,
   runException,
   snapshotRun,
   type RunSnapshot,
 } from "./run-store.js";
+import { RUN_ENGINE, RUN_MODEL } from "./run.tokens.js";
+import { mergeRunUsage } from "./run-usage.js";
+import { createExecutionTiming } from "./run-observability.js";
 
-export const RUN_ENGINE = Symbol("RUN_ENGINE");
+export { RUN_ENGINE } from "./run.tokens.js";
 export type RunEngine = ReturnType<typeof createAgentEngine>;
 
 const RUN_TIMEOUT_MS = 90_000;
@@ -68,8 +79,6 @@ const DEFAULT_TITLE = "新会话";
 
 const digest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const hasExpired = (expiresAt?: string) =>
-  !!expiresAt && Date.parse(expiresAt) <= Date.now();
 const notResumable = () =>
   runException(
     409,
@@ -83,38 +92,74 @@ type ClaimedRun = {
   token: string;
   stateVersion: number;
   snapshot: RunSnapshot;
+  queuedAt: string;
 };
 
-export const acceptedRun = ({ id, userMessageId, assistantMessageId, status }: RunResult) =>
-  RunAccepted.parse({ runId: id, userMessageId, assistantMessageId, status, streamUrl: runStreamUrl(id) });
+export const acceptedRun = ({
+  id,
+  userMessageId,
+  assistantMessageId,
+  status,
+}: RunResult) =>
+  RunAccepted.parse({
+    runId: id,
+    userMessageId,
+    assistantMessageId,
+    status,
+    streamUrl: runStreamUrl(id),
+  });
 
-const clarificationOptions = (checkpoint: AgentTurnResult & { status: "waiting_input" }) => {
+const clarificationOptions = (
+  checkpoint: AgentTurnResult & { status: "waiting_input" },
+) => {
   if (checkpoint.checkpoint.question === GRAPH_REFERENCE_QUESTION) return [];
   const conflict = checkpoint.checkpoint.conflictKey;
   const decision = checkpoint.checkpoint.decision;
   if (conflict) {
-    const values = [checkpoint.constraints[conflict], decision.constraintUpdates[conflict]];
-    return [...new Set(values.filter((value) => value !== undefined))].map((value) => ({ value, label: value }));
+    const values = [
+      checkpoint.constraints[conflict],
+      decision.constraintUpdates[conflict],
+    ];
+    return [...new Set(values.filter((value) => value !== undefined))].map(
+      (value) => ({ value, label: value }),
+    );
   }
-  if (decision.intents.includes("generate_graph") && !checkpoint.constraints.projectGoal) {
-    return ["在线订单系统", "商品库存系统", "预约管理系统"].map((value) => ({ value, label: value }));
+  if (
+    decision.intents.includes("generate_graph") &&
+    !checkpoint.constraints.projectGoal
+  ) {
+    return ["在线订单系统", "商品库存系统", "预约管理系统"].map((value) => ({
+      value,
+      label: value,
+    }));
   }
   return [];
 };
 
 @Injectable()
-export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy {
+export class AgentRunService
+  implements OnApplicationBootstrap, OnModuleDestroy
+{
   private readonly logger = new Logger(AgentRunService.name);
   private readonly running = new Map<string, AbortController>();
   private readonly dispatched = new Map<string, Promise<void>>();
   private closing = false;
-  readonly events = new RunEvents();
+  readonly events: RunEvents;
 
   constructor(
     @Inject(DatabaseService)
     private readonly database: Pick<DatabaseService, "dataSource">,
     @Inject(RUN_ENGINE) private readonly engine: RunEngine | null,
-  ) {}
+    @Optional()
+    @Inject(ObservabilityService)
+    private readonly observability?: ObservabilityService,
+    @Optional()
+    @Inject(RUN_MODEL)
+    private readonly configuredModel = "unconfigured",
+    @Optional() @Inject(RunEvents) events?: RunEvents,
+  ) {
+    this.events = events ?? new RunEvents();
+  }
 
   accept = async (
     ownerId: string,
@@ -128,8 +173,14 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
     const scopedOwner = resourceId(ownerId);
     const scope = { conversationId: resourceId(conversationId) };
     const attachments = [...new Set((input.attachments ?? []).map(resourceId))];
-    const graphReferenceMessageId = input.graphReferenceMessageId && resourceId(input.graphReferenceMessageId);
-    const hash = digest({ content: input.content, attachments, graphReferenceMessageId });
+    const graphReferenceMessageId =
+      input.graphReferenceMessageId &&
+      resourceId(input.graphReferenceMessageId);
+    const hash = digest({
+      content: input.content,
+      attachments,
+      graphReferenceMessageId,
+    });
 
     return this.database.dataSource.transaction(async (manager) => {
       const conversation = await getOwnedConversation(
@@ -146,7 +197,11 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
 
       this.requireEngine();
       if (graphReferenceMessageId)
-        await this.referencedGraph(manager, conversation.id, graphReferenceMessageId);
+        await this.referencedGraph(
+          manager,
+          conversation.id,
+          graphReferenceMessageId,
+        );
       const active = await runs.findOneBy({
         conversationId: conversation.id,
         status: In(RUN_ACTIVE_STATUSES),
@@ -165,7 +220,8 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
           );
         }
         metadata.receipts.push({ key, hash });
-        if (graphReferenceMessageId) metadata.graphReferenceMessageId = graphReferenceMessageId;
+        if (graphReferenceMessageId)
+          metadata.graphReferenceMessageId = graphReferenceMessageId;
         await this.resumeLocked(
           manager,
           conversation,
@@ -178,11 +234,15 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       }
 
       if (attachments.length !== 0) {
-        const count = await manager.countBy(KnowledgeFileEntity, {
-          projectId: conversation.projectId,
-          uuid: In(attachments),
-        });
-        if (count !== attachments.length)
+        const files = await manager.getRepository(KnowledgeFileEntity)
+          .createQueryBuilder("file")
+          .where("file.project_id = :projectId", {
+            projectId: conversation.projectId,
+          })
+          .andWhere("file.uuid IN (:...attachments)", { attachments })
+          .setLock("pessimistic_read", undefined, ["file"])
+          .getMany();
+        if (files.length !== attachments.length)
           throw runException(
             404,
             ERROR_CODES.FILE_NOT_FOUND,
@@ -208,7 +268,13 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         userMessageId: user.id,
         assistantMessageId: assistant.id,
         status: "queued",
-        metadata: RunMetadata.parse({ attachments, graphReferenceMessageId, receipts: [{ key, hash }], traceId }),
+        metadata: RunMetadata.parse({
+          attachments,
+          graphReferenceMessageId,
+          receipts: [{ key, hash }],
+          traceId,
+          queuedAt: new Date().toISOString(),
+        }),
       });
       await manager.update(ConversationEntity, conversation.id, {
         updatedAt: new Date(),
@@ -227,65 +293,157 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
     const input = AnswerCardInput.parse(body);
     const messageUuid = resourceId(messageId);
     const hash = digest({ messageUuid, input });
-    const result = await this.database.dataSource.transaction(async (manager) => {
-      const conversation = await getOwnedConversation(manager, resourceId(ownerId), { conversationId: resourceId(conversationId) });
-      const replay = await this.replay(manager, conversation, IdempotencyKey.parse(key), hash);
-      if (replay) return (await snapshotRun(manager, replay, conversation)).run;
+    const result = await this.database.dataSource.transaction(
+      async (manager) => {
+        const conversation = await getOwnedConversation(
+          manager,
+          resourceId(ownerId),
+          { conversationId: resourceId(conversationId) },
+        );
+        const replay = await this.replay(
+          manager,
+          conversation,
+          IdempotencyKey.parse(key),
+          hash,
+        );
+        if (replay)
+          return (await snapshotRun(manager, replay, conversation)).run;
 
-      const assistant = await manager.findOneBy(MessageEntity, { uuid: messageUuid, conversationId: conversation.id, role: "assistant" });
-      const card = MessageMetadata.parse(assistant?.metadata ?? {}).card;
-      const run = assistant && await manager.findOneBy(RunEntity, { assistantMessageId: assistant.id, conversationId: conversation.id });
-      if (!card || !run || (input.cardId !== undefined && input.cardId !== card.id))
-        throw runException(404, ERROR_CODES.CARD_NOT_FOUND, "追问卡片不存在");
-      const metadata = RunMetadata.parse(run.metadata);
-      if (await this.expire(manager, run) || card.status === "expired") return null;
-      if (card.status !== "pending") {
-        if (card.status === "answered" && digest(card.answer) === digest({ values: input.values, isCustom: input.isCustom }))
-          return (await snapshotRun(manager, run, conversation)).run;
-        throw notResumable();
-      }
+        const assistant = await manager.findOneBy(MessageEntity, {
+          uuid: messageUuid,
+          conversationId: conversation.id,
+          role: "assistant",
+        });
+        const card = MessageMetadata.parse(assistant?.metadata ?? {}).card;
+        const run =
+          assistant &&
+          (await manager.findOneBy(RunEntity, {
+            assistantMessageId: assistant.id,
+            conversationId: conversation.id,
+          }));
+        if (
+          !card ||
+          !run ||
+          (input.cardId !== undefined && input.cardId !== card.id)
+        )
+          throw runException(404, ERROR_CODES.CARD_NOT_FOUND, "追问卡片不存在");
+        const metadata = RunMetadata.parse(run.metadata);
+        if ((await this.expire(manager, run)) || card.status === "expired")
+          return null;
+        if (card.status !== "pending") {
+          if (
+            card.status === "answered" &&
+            digest(card.answer) ===
+              digest({ values: input.values, isCustom: input.isCustom })
+          )
+            return (await snapshotRun(manager, run, conversation)).run;
+          throw notResumable();
+        }
 
-      const answer = this.cardAnswer(card, input);
-      this.requireEngine();
-      metadata.receipts.push({ key, hash });
-      await this.resumeLocked(manager, conversation, run, metadata, card.id, answer, { values: input.values, isCustom: input.isCustom });
-      return (await snapshotRun(manager, run, conversation)).run;
-    });
-    if (!result) throw runException(409, ERROR_CODES.CARD_EXPIRED, "这张追问卡片已过期，请重新发送请求");
+        const answer = this.cardAnswer(card, input);
+        this.requireEngine();
+        metadata.receipts.push({ key, hash });
+        await this.resumeLocked(
+          manager,
+          conversation,
+          run,
+          metadata,
+          card.id,
+          answer,
+          { values: input.values, isCustom: input.isCustom },
+        );
+        return (await snapshotRun(manager, run, conversation)).run;
+      },
+    );
+    if (!result)
+      throw runException(
+        409,
+        ERROR_CODES.CARD_EXPIRED,
+        "这张追问卡片已过期，请重新发送请求",
+      );
     return result;
   };
 
   private cardAnswer = (card: ConstraintCard, input: AnswerCardInput) => {
     const { values, isCustom } = input;
-    const possible = new Map(card.options.map(({ value, label }) => [value, label]));
+    const possible = new Map(
+      card.options.map(({ value, label }) => [value, label]),
+    );
     if (
       new Set(values).size !== values.length ||
       ((card.kind !== "multi" || isCustom) && values.length !== 1) ||
-      (!isCustom && card.kind !== "text" && values.some((value) => !possible.has(value)))
-    ) throw runException(422, ERROR_CODES.VALIDATION_FAILED, "请选择卡片提供的回答选项");
-    const answer = AgentTurn.shape.input.safeParse(values.map((value) => isCustom ? value : possible.get(value) ?? value).join("、"));
-    if (!answer.success) throw runException(422, ERROR_CODES.VALIDATION_FAILED, "回答太长，请缩短后重试");
+      (!isCustom &&
+        card.kind !== "text" &&
+        values.some((value) => !possible.has(value)))
+    )
+      throw runException(
+        422,
+        ERROR_CODES.VALIDATION_FAILED,
+        "请选择卡片提供的回答选项",
+      );
+    const answer = AgentTurn.shape.input.safeParse(
+      values
+        .map((value) => (isCustom ? value : (possible.get(value) ?? value)))
+        .join("、"),
+    );
+    if (!answer.success)
+      throw runException(
+        422,
+        ERROR_CODES.VALIDATION_FAILED,
+        "回答太长，请缩短后重试",
+      );
     return answer.data;
   };
 
-  private replay = async (manager: EntityManager, conversation: ConversationEntity, key: string, hash: string) => {
-    const existing = await manager.getRepository(RunEntity).createQueryBuilder("run")
-      .where("run.conversation_id = :conversationId", { conversationId: conversation.id })
-      .andWhere("(run.metadata -> 'receipts') @> CAST(:receipt AS jsonb)", { receipt: JSON.stringify([{ key }]) })
+  private replay = async (
+    manager: EntityManager,
+    conversation: ConversationEntity,
+    key: string,
+    hash: string,
+  ) => {
+    const existing = await manager
+      .getRepository(RunEntity)
+      .createQueryBuilder("run")
+      .where("run.conversation_id = :conversationId", {
+        conversationId: conversation.id,
+      })
+      .andWhere("(run.metadata -> 'receipts') @> CAST(:receipt AS jsonb)", {
+        receipt: JSON.stringify([{ key }]),
+      })
       .getOne();
     if (existing) {
-      if (RunMetadata.parse(existing.metadata).receipts.find((receipt) => receipt.key === key)?.hash !== hash)
-        throw runException(409, ERROR_CODES.IDEMPOTENCY_KEY_REUSED, "该请求键已用于其他消息");
+      if (
+        RunMetadata.parse(existing.metadata).receipts.find(
+          (receipt) => receipt.key === key,
+        )?.hash !== hash
+      )
+        throw runException(
+          409,
+          ERROR_CODES.IDEMPOTENCY_KEY_REUSED,
+          "该请求键已用于其他消息",
+        );
       await this.expire(manager, existing);
     }
     return existing;
   };
 
-  private referencedGraph = async (manager: EntityManager, conversationId: string, messageId: string) => {
-    const message = await manager.findOneBy(MessageEntity, { uuid: messageId, conversationId, role: "assistant" });
+  private referencedGraph = async (
+    manager: EntityManager,
+    conversationId: string,
+    messageId: string,
+  ) => {
+    const message = await manager.findOneBy(MessageEntity, {
+      uuid: messageId,
+      conversationId,
+      role: "assistant",
+    });
     const graph = GraphInput.safeParse(message?.graphSnapshot);
     if (!graph.success)
-      throw runException(404, ERROR_CODES.MESSAGE_NOT_FOUND, "找不到这张历史架构图，请从当前会话重新选择");
+      throw runException(
+        404,
+        ERROR_CODES.MESSAGE_NOT_FOUND,
+        "找不到这张历史架构图，请从当前会话重新选择",
+      );
     return { messageId, graph: graph.data };
   };
 
@@ -376,6 +534,7 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
 
     metadata.usedInterrupts[interruptId] = digest(answer);
     metadata.response = { messageId: response.id, answer };
+    metadata.queuedAt = new Date().toISOString();
     delete metadata.interrupt;
     run.status = "queued";
     run.metadata = metadata;
@@ -405,22 +564,51 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
     ]);
     const { assistantMessageId } = claim.snapshot.run;
     const traceId = claim.snapshot.traceId ?? randomUUID();
+    const timing = createExecutionTiming({ queuedAt: claim.queuedAt });
+    const telemetryIdentity: RunTelemetryIdentity = {
+      runId: scope.runId,
+      projectId: claim.turn.projectId,
+      model: this.configuredModel,
+      traceId,
+    };
+    this.observability?.runStarted({
+      ...telemetryIdentity,
+      queuedMs: timing.queuedMs,
+    });
     let lastSavedAt = 0;
     let persistedText = "";
     let receivedText: string | undefined;
+    let firstTextDeltaLogged = false;
+    const usageSamples: Usage[] = [];
 
     const flushPartial = async () => {
       const text = receivedText;
-      if (text === undefined || (lastSavedAt !== 0 && text === persistedText)) return;
-      const saved = await this.database.dataSource.transaction(async (manager) => {
-        const conversation = await getOwnedConversation(manager, scopedOwner, scope);
-        const run = await manager.findOneByOrFail(RunEntity, { uuid: scope.runId, conversationId: conversation.id });
-        if (!this.ownsClaim(run, claim)) return false;
-        await manager.update(MessageEntity, { id: run.assistantMessageId, conversationId: conversation.id }, { content: text });
-        return true;
-      });
+      if (text === undefined || (lastSavedAt !== 0 && text === persistedText))
+        return;
+      const saved = await this.database.dataSource.transaction(
+        async (manager) => {
+          const conversation = await getOwnedConversation(
+            manager,
+            scopedOwner,
+            scope,
+          );
+          const run = await manager.findOneByOrFail(RunEntity, {
+            uuid: scope.runId,
+            conversationId: conversation.id,
+          });
+          if (!this.ownsClaim(run, claim)) return false;
+          await manager.update(
+            MessageEntity,
+            { id: run.assistantMessageId, conversationId: conversation.id },
+            { content: text },
+          );
+          return true;
+        },
+      );
       if (!saved || controller.signal.aborted) return;
-      const replace = (!lastSavedAt && Boolean(claim.resume)) || !text.startsWith(persistedText);
+      const replace =
+        (!lastSavedAt && Boolean(claim.resume)) ||
+        !text.startsWith(persistedText);
       this.events.publish(runId, {
         type: "text-delta",
         messageId: assistantMessageId,
@@ -432,21 +620,52 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
     };
 
     try {
-      this.events.begin(claim.snapshot, traceId, claim.resume ? true : undefined);
+      this.events.begin(
+        claim.snapshot,
+        traceId,
+        claim.resume ? true : undefined,
+      );
       const result = AgentTurnResult.parse(
         await engine.execute(claim.turn, {
           resume: claim.resume,
           signal,
           deadlineAt,
-          onStage: (stage) => this.events.publish(runId, { type: "status", stage }),
+          onStage: (stage) =>
+            this.events.publish(runId, { type: "status", stage }),
+          onUsage: (usage) => {
+            const parsed = Usage.safeParse(usage);
+            if (parsed.success) usageSamples.push(parsed.data);
+          },
+          onToolCall: ({ tool, success }) => this.observability?.toolCallFinished({
+            ...telemetryIdentity,
+            tool,
+            success,
+          }),
           onTextDelta: async (delta, replace) => {
+            if (!firstTextDeltaLogged && delta.length > 0) {
+              firstTextDeltaLogged = true;
+              this.observability?.runFirstTextDelta({
+                ...telemetryIdentity,
+                firstTextDeltaMs: timing.elapsedMs(),
+              });
+            }
             receivedText = replace ? delta : (receivedText ?? "") + delta;
-            if (replace || Date.now() - lastSavedAt >= PARTIAL_SAVE_INTERVAL_MS) await flushPartial();
+            if (replace || Date.now() - lastSavedAt >= PARTIAL_SAVE_INTERVAL_MS)
+              await flushPartial();
           },
         }),
       );
       signal.throwIfAborted();
       const completion = await this.commit(scopedOwner, scope, claim, result);
+      if (completion?.graphAudit) {
+        this.observability?.agentGraphCommitted({
+          actorId: scopedOwner,
+          runId: scope.runId,
+          projectId: completion.graphAudit.projectId,
+          conversationId: completion.graphAudit.conversationId,
+          draftVersion: completion.graphAudit.draftVersion,
+        });
+      }
       if (completion && result.status === "succeeded") {
         const finishExtras = async () => {
           try {
@@ -480,21 +699,60 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       const detached =
         error instanceof HttpException && error.getStatus() === 404;
       if (!detached) {
-        const failed = await this.database.dataSource.transaction(async (manager) => {
-          await getOwnedConversation(manager, scopedOwner, scope);
-          const run = await manager.findOneByOrFail(RunEntity, {
-            uuid: scope.runId,
-          });
-          if (!this.ownsClaim(run, claim)) return false;
-          await this.finish(manager, run, "failed", { code, message });
-          return true;
-        });
-        if (failed) this.logger.warn(`运行失败 runId=${scope.runId} code=${code}`);
+        const failed = await this.database.dataSource.transaction(
+          async (manager) => {
+            await getOwnedConversation(manager, scopedOwner, scope);
+            const run = await manager.findOneByOrFail(RunEntity, {
+              uuid: scope.runId,
+            });
+            if (!this.ownsClaim(run, claim)) return false;
+            await this.finish(manager, run, "failed", { code, message });
+            return true;
+          },
+        );
+        if (failed)
+          this.logger.warn(`运行失败 runId=${scope.runId} code=${code}`);
       }
     } finally {
       this.running.delete(scope.runId);
     }
-    await this.publishResult(scopedOwner, scope.runId);
+    let observedUsage = mergeRunUsage(null, usageSamples);
+    if (usageSamples.length > 0) {
+      try {
+        observedUsage = await this.persistUsage(
+          scopedOwner,
+          scope,
+          usageSamples,
+        );
+      } catch {
+        this.logger.warn(`保存模型用量失败 runId=${scope.runId}`);
+      }
+    }
+    const finalSnapshot = await this.publishResult(scopedOwner, scope.runId);
+    const durationMs = timing.elapsedMs();
+    if (finalSnapshot.run.status === "waiting_input") {
+      this.observability?.runStatusChanged({
+        ...telemetryIdentity,
+        status: finalSnapshot.run.status,
+        durationMs,
+      });
+    } else {
+      this.observability?.runFinished({
+        ...telemetryIdentity,
+        ...(observedUsage
+          ? {
+              model: observedUsage.model,
+              inputTokens: observedUsage.inputTokens,
+              outputTokens: observedUsage.outputTokens,
+            }
+          : {}),
+        status: finalSnapshot.run.status,
+        durationMs,
+        ...(finalSnapshot.run.error
+          ? { errorCode: finalSnapshot.run.error.code }
+          : {}),
+      });
+    }
   };
 
   dispatch = (ownerId: string, run: RunResult) => {
@@ -512,7 +770,8 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
     this.dispatched.set(run.id, queued);
     const release = async () => {
       await queued;
-      if (this.dispatched.get(run.id) === queued) this.dispatched.delete(run.id);
+      if (this.dispatched.get(run.id) === queued)
+        this.dispatched.delete(run.id);
     };
     void release();
   };
@@ -520,6 +779,39 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
   private publishResult = async (ownerId: string, runId: string) => {
     const snapshot = await this.snapshot(ownerId, runId);
     this.events.settle(snapshot, snapshot.traceId ?? randomUUID());
+    return snapshot;
+  };
+
+  private persistUsage = async (
+    ownerId: string,
+    scope: { runId: string },
+    samples: readonly Usage[],
+  ): Promise<Usage | null> => {
+    return this.database.dataSource.transaction(async (manager) => {
+      const conversation = await getOwnedConversation(manager, ownerId, scope);
+      const run = await manager.findOneByOrFail(RunEntity, {
+        uuid: scope.runId,
+        conversationId: conversation.id,
+      });
+      const usage = mergeRunUsage(run.usage, samples);
+      if (!usage) {
+        this.logger.warn(
+          `运行报告了多个模型的用量，已跳过聚合 runId=${scope.runId}`,
+        );
+        return null;
+      }
+      const assistant = await manager.findOneByOrFail(MessageEntity, {
+        id: run.assistantMessageId,
+        conversationId: conversation.id,
+      });
+      const metadata = MessageMetadata.parse(assistant.metadata ?? {});
+      run.usage = usage;
+      await manager.save(RunEntity, run);
+      await manager.update(MessageEntity, assistant.id, {
+        metadata: { ...metadata, usage },
+      });
+      return usage;
+    });
   };
 
   private claim = async (
@@ -562,7 +854,9 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         .addOrderBy("message.id", "DESC")
         .take(AGENT_HISTORY_LIMIT);
       if (metadata.checkpoint?.rename)
-        historyQuery.andWhere("message.id < :originalMessageId", { originalMessageId: user.id });
+        historyQuery.andWhere("message.id < :originalMessageId", {
+          originalMessageId: user.id,
+        });
       const history = await historyQuery.getMany();
 
       const draft = GraphInput.nullable().safeParse(
@@ -586,9 +880,15 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
           .map(({ role, content }) => ({ role, content })),
         draftGraph: draft.data,
         draftVersion: conversation.draftVersion,
-        ...(metadata.graphReferenceMessageId ? {
-          referencedGraph: await this.referencedGraph(manager, conversation.id, metadata.graphReferenceMessageId),
-        } : {}),
+        ...(metadata.graphReferenceMessageId
+          ? {
+              referencedGraph: await this.referencedGraph(
+                manager,
+                conversation.id,
+                metadata.graphReferenceMessageId,
+              ),
+            }
+          : {}),
         constraints: state?.constraintsData ?? {},
       });
       if (!parsedTurn.success) {
@@ -605,21 +905,28 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
               answer: metadata.response.answer,
             }
           : undefined;
+      const versionedMetadata = recordPromptVersion(metadata, Boolean(resume));
       const token = randomUUID();
-      metadata.lease = {
+      const queuedAt = versionedMetadata.queuedAt ?? run.createdAt.toISOString();
+      delete versionedMetadata.queuedAt;
+      versionedMetadata.lease = {
         token,
         expiresAt: new Date(Date.now() + LEASE_TIMEOUT_MS).toISOString(),
       };
       run.status = "running";
-      run.metadata = metadata;
+      run.metadata = versionedMetadata;
       await manager.save(RunEntity, run);
-      await manager.save(MessageEntity, { id: assistant.id, draftGraphContext: { graph: draft.data } });
+      await manager.save(MessageEntity, {
+        id: assistant.id,
+        draftGraphContext: { graph: draft.data },
+      });
       return {
         turn: parsedTurn.data,
         resume,
         token,
         stateVersion: state?.version ?? 0,
         snapshot: await snapshotRun(manager, run, conversation),
+        queuedAt,
       };
     });
   };
@@ -646,7 +953,10 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         : await manager.findOneBy(AgentStateEntity, {
             conversationId: conversation.id,
           });
-      if (!isConversationReply && (state?.version ?? 0) !== claim.stateVersion) {
+      if (
+        !isConversationReply &&
+        (state?.version ?? 0) !== claim.stateVersion
+      ) {
         await this.finish(manager, run, "failed", {
           code: ERROR_CODES.RUN_NOT_RESUMABLE,
           message: "会话约束已更新，请重新发送请求",
@@ -662,13 +972,16 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
       const savedDraftVersion = claim.turn.draftVersion + 1;
       if (graph) {
         const nodeIds = new Set(graph.nodes.map(({ id }) => id));
-        const layout = DraftLayout.nullable().safeParse(conversation.currentDraftLayout);
+        const layout = DraftLayout.nullable().safeParse(
+          conversation.currentDraftLayout,
+        );
         const saved = await manager.update(
           ConversationEntity,
           { id: conversation.id, draftVersion: claim.turn.draftVersion },
           {
             currentDraftGraph: graph,
-            currentDraftLayout: layout.data?.filter(({ nodeId }) => nodeIds.has(nodeId)) ?? null,
+            currentDraftLayout:
+              layout.data?.filter(({ nodeId }) => nodeIds.has(nodeId)) ?? null,
             draftVersion: savedDraftVersion,
             updatedAt: now,
           },
@@ -732,14 +1045,19 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         delete metadata.response;
         metadata.interrupt = interrupt;
         metadata.checkpoint = result.checkpoint;
-        metadata.streamSequence = Math.max(metadata.streamSequence, this.events.sequence(run.uuid) + RESULT_FRAME_LIMIT);
+        metadata.streamSequence = Math.max(
+          metadata.streamSequence,
+          this.events.sequence(run.uuid) + RESULT_FRAME_LIMIT,
+        );
         run.status = "waiting_input";
         run.metadata = metadata;
         await manager.save(RunEntity, run);
         return null;
       }
 
-      const content = graph ? formatSavedCanvasReply(result.text, savedDraftVersion) : result.text;
+      const content = graph
+        ? formatSavedCanvasReply(result.text, savedDraftVersion)
+        : result.text;
       await manager.update(MessageEntity, assistant.id, {
         content,
         graphSnapshot: graph,
@@ -753,19 +1071,41 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
         title: conversation.title,
         content,
         updatedAt: now,
+        graphAudit: graph
+          ? {
+              projectId: claim.turn.projectId,
+              conversationId: claim.turn.conversationId,
+              draftVersion: savedDraftVersion,
+            }
+          : undefined,
       };
     });
   };
 
-  active = async (ownerId: string, conversationId: string): Promise<ActiveRun> => {
+  active = async (
+    ownerId: string,
+    conversationId: string,
+  ): Promise<ActiveRun> => {
     return this.database.dataSource.transaction(async (manager) => {
-      const conversation = await getOwnedConversation(manager, resourceId(ownerId), { conversationId: resourceId(conversationId) });
+      const conversation = await getOwnedConversation(
+        manager,
+        resourceId(ownerId),
+        { conversationId: resourceId(conversationId) },
+      );
       const runs = manager.getRepository(RunEntity);
-      const latest = await runs.findOne({ where: { conversationId: conversation.id }, order: { id: "DESC" } });
+      const latest = await runs.findOne({
+        where: { conversationId: conversation.id },
+        order: { id: "DESC" },
+      });
       if (!latest) return { run: null, latest: null };
       await this.expire(manager, latest);
-      const handle = acceptedRun((await snapshotRun(manager, latest, conversation)).run);
-      return { run: RUN_ACTIVE_STATUSES.includes(latest.status) ? handle : null, latest: handle };
+      const handle = acceptedRun(
+        (await snapshotRun(manager, latest, conversation)).run,
+      );
+      return {
+        run: RUN_ACTIVE_STATUSES.includes(latest.status) ? handle : null,
+        latest: handle,
+      };
     });
   };
 
@@ -812,18 +1152,23 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
   };
 
   onApplicationBootstrap = async () => {
-    const result = await this.database.dataSource.createQueryBuilder().update(RunEntity)
+    const result = await this.database.dataSource
+      .createQueryBuilder()
+      .update(RunEntity)
       .set({
         status: "failed",
         finishReason: "error",
         errorCode: ERROR_CODES.RUN_NOT_RESUMABLE,
-        errorMessage: "服务重启中断了这次任务，已保存的回答仍可查看。请重新发送。",
+        errorMessage:
+          "服务重启中断了这次任务，已保存的回答仍可查看。请重新发送。",
         finishedAt: new Date(),
-        metadata: () => "metadata - 'lease' - 'checkpoint' - 'interrupt' - 'response'",
+        metadata: () =>
+          "metadata - 'lease' - 'checkpoint' - 'interrupt' - 'response'",
       })
       .where({ status: In(["queued", "running"]) })
       .execute();
-    if (result.affected) this.logger.warn(`服务恢复了 ${result.affected} 条被中断的运行记录`);
+    if (result.affected)
+      this.logger.warn(`服务恢复了 ${result.affected} 条被中断的运行记录`);
   };
 
   onModuleDestroy = async () => {
@@ -849,68 +1194,14 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
   private expire = async (
     manager: EntityManager,
     run: RunEntity,
-  ): Promise<boolean> => {
-    const metadata = RunMetadata.parse(run.metadata ?? {});
-    if (
-      run.status === "running" &&
-      (!metadata.lease || hasExpired(metadata.lease.expiresAt))
-    ) {
-      await this.finish(manager, run, "failed", {
-        code: ERROR_CODES.RUN_NOT_RESUMABLE,
-        message: "运行超时，请重新发起请求",
-      });
-      return true;
-    }
-    if (
-      run.status === "waiting_input" &&
-      hasExpired(metadata.interrupt?.expiresAt)
-    ) {
-      await this.finish(manager, run, "canceled");
-      return true;
-    }
-    return false;
-  };
+  ): Promise<boolean> => expireRun(manager, run, this.events.sequence(run.uuid));
 
   private finish = async (
     manager: EntityManager,
     run: RunEntity,
-    status: "succeeded" | "failed" | "canceled",
+    status: TerminalRunStatus,
     error?: { code: string; message: string },
-  ) => {
-    const metadata = RunMetadata.parse(run.metadata ?? {});
-    if (run.status === "waiting_input") {
-      const { assistant } = await getRunMessages(manager, run);
-      const messageMetadata = MessageMetadata.parse(assistant.metadata ?? {});
-      if (messageMetadata.card?.status === "pending") {
-        messageMetadata.card.status = hasExpired(metadata.interrupt?.expiresAt)
-          ? "expired"
-          : "ignored";
-        await manager.update(MessageEntity, assistant.id, {
-          metadata: messageMetadata,
-        });
-      }
-    }
-
-    delete metadata.checkpoint;
-    delete metadata.interrupt;
-    delete metadata.lease;
-    delete metadata.response;
-    metadata.streamSequence = Math.max(metadata.streamSequence, this.events.sequence(run.uuid) + RESULT_FRAME_LIMIT);
-    Object.assign(run, {
-      status,
-      metadata,
-      finishReason:
-        status === "succeeded"
-          ? "stop"
-          : status === "failed"
-            ? "error"
-            : "canceled",
-      errorCode: error?.code ?? null,
-      errorMessage: error?.message ?? null,
-      finishedAt: new Date(),
-    });
-    await manager.save(RunEntity, run);
-  };
+  ) => finishRun(manager, run, status, this.events.sequence(run.uuid), error);
 
   private persistExtras = async (
     engine: RunEngine,
@@ -925,14 +1216,21 @@ export class AgentRunService implements OnApplicationBootstrap, OnModuleDestroy 
   ) => {
     const includeTitle = completion.title === DEFAULT_TITLE;
     const extras = await engine.generateExtras(
-      { userInput: claim.turn.input, assistantText: completion.content, includeTitle },
+      {
+        userInput: claim.turn.input,
+        assistantText: completion.content,
+        includeTitle,
+      },
       AbortSignal.timeout(EXTRAS_TIMEOUT_MS),
     );
     await this.database.dataSource.transaction(async (manager) => {
-      const conversation = await manager.findOne(ConversationEntity, {
-        where: { id: completion.conversationId },
-        lock: { mode: "pessimistic_write" },
-      });
+      const conversation = await manager.getRepository(ConversationEntity)
+        .createQueryBuilder("conversation")
+        .innerJoin(ProjectEntity, "project", "project.id = conversation.project_id")
+        .where("conversation.id = :conversationId", { conversationId: completion.conversationId })
+        .andWhere("conversation.deleted_at IS NULL AND project.deleted_at IS NULL")
+        .setLock("pessimistic_write", undefined, ["conversation", "project"])
+        .getOne();
       if (!conversation) return;
       const assistant = await manager.findOneBy(MessageEntity, {
         id: completion.assistantId,

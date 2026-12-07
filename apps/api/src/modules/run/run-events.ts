@@ -1,4 +1,5 @@
 import { ERROR_CODES, Graph, SSE_DONE, type RunStatus, type SseFrame } from "@arch-flow/shared";
+import { Injectable } from "@nestjs/common";
 import { runException, type RunSnapshot } from "./run-store.js";
 
 const REPLAY_TTL_MS = 10 * 60_000;
@@ -55,6 +56,7 @@ const resultFrames = ({ run, message, interrupt }: RunSnapshot): Frame[] => {
 const isActive = (status: RunStatus) => status === "queued" || status === "running";
 const isTerminal = (status: RunStatus) => !isActive(status) && status !== "waiting_input";
 
+@Injectable()
 export class RunEvents {
   private readonly journals = new Map<string, Journal>();
 

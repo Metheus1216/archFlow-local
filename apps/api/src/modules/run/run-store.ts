@@ -5,6 +5,7 @@ import {
   RunEntity,
   UserEntity,
 } from "@arch-flow/db";
+import { AGENT_PROMPT_VERSION } from "@arch-flow/agent";
 import {
   AgentCheckpoint,
   AgentTurn,
@@ -14,6 +15,7 @@ import {
   Message,
   Run,
   TraceId,
+  Usage,
 } from "@arch-flow/shared";
 import { HttpException } from "@nestjs/common";
 import { type EntityManager, In } from "typeorm";
@@ -26,6 +28,7 @@ const executionLease = z.object({
   token: z.uuid(),
   expiresAt: z.iso.datetime(),
 });
+const promptVersion = z.string().regex(/^\d{4}-\d{2}-\d{2}\.\d+$/u);
 
 export const RunMetadata = z.looseObject({
   attachments: AgentTurn.shape.attachments.default([]),
@@ -33,6 +36,9 @@ export const RunMetadata = z.looseObject({
   usedInterrupts: z.record(z.uuid(), z.string()).default({}),
   graphReferenceMessageId: z.uuid().optional(),
   traceId: TraceId.optional(),
+  queuedAt: z.iso.datetime().optional(),
+  promptVersion: promptVersion.optional(),
+  promptVersions: z.array(promptVersion).optional(),
   streamSequence: Count.default(0),
   interrupt: Interrupt.optional(),
   checkpoint: AgentCheckpoint.optional(),
@@ -42,6 +48,24 @@ export const RunMetadata = z.looseObject({
   lease: executionLease.optional(),
 });
 export type RunMetadata = z.infer<typeof RunMetadata>;
+
+export const recordPromptVersion = (
+  metadata: RunMetadata,
+  resumed: boolean,
+): RunMetadata => {
+  const promptVersions = metadata.promptVersions ?? [];
+  const versions = promptVersions.includes(AGENT_PROMPT_VERSION)
+    ? promptVersions
+    : [...promptVersions, AGENT_PROMPT_VERSION];
+
+  return {
+    ...metadata,
+    ...(!resumed && metadata.promptVersion === undefined
+      ? { promptVersion: AGENT_PROMPT_VERSION }
+      : {}),
+    promptVersions: versions,
+  };
+};
 
 export const runException = (status: number, code: string, message: string) =>
   new HttpException({ code, message }, status);
@@ -64,7 +88,9 @@ export const getOwnedConversation = async (
     .innerJoin(ProjectEntity, "project", "project.id = conversation.project_id")
     .innerJoin(UserEntity, "owner", "owner.id = project.user_id")
     .where("owner.uuid = :ownerId", { ownerId })
-    .setLock("pessimistic_write", undefined, ["conversation"]);
+    .andWhere("project.deleted_at IS NULL")
+    .andWhere("conversation.deleted_at IS NULL")
+    .setLock("pessimistic_write", undefined, ["conversation", "project"]);
 
   if ("runId" in scope) {
     query.innerJoin(
@@ -140,6 +166,7 @@ export const snapshotRun = async (
     draftVersion: conversation.draftVersion,
     traceId: metadata.traceId,
     streamSequence: metadata.streamSequence,
+    usage: Usage.nullable().catch(null).parse(run.usage),
   };
 };
 
