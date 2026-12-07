@@ -1,23 +1,19 @@
 import {
   Catch,
   HttpException,
-  Logger,
   type ArgumentsHost,
   type ExceptionFilter,
 } from "@nestjs/common";
 import { HttpAdapterHost } from "@nestjs/core";
 import type { Request } from "express";
 import { z } from "zod";
-import {
-  ERROR_CODES,
-  FieldError,
-  type ApiResponse,
-} from "@arch-flow/shared";
+import { ERROR_CODES, FieldError, type ApiResponse } from "@arch-flow/shared";
 import {
   toFieldErrors,
   ZodValidationException,
 } from "./zod-validation.pipe.js";
 import { getTraceId } from "./api-response.js";
+import { ObservabilityService } from "../observability/observability.service.js";
 
 type ErrorBody = {
   code: string;
@@ -62,9 +58,10 @@ const statusCodeToErrorCode = (status: number): string => {
  */
 @Catch()
 export class HttpExceptionFilter implements ExceptionFilter {
-  private readonly logger = new Logger(HttpExceptionFilter.name);
-
-  constructor(private readonly httpAdapterHost: HttpAdapterHost) {}
+  constructor(
+    private readonly httpAdapterHost: HttpAdapterHost,
+    private readonly observability: ObservabilityService,
+  ) {}
 
   catch = (exception: unknown, host: ArgumentsHost): void => {
     const { httpAdapter } = this.httpAdapterHost;
@@ -75,16 +72,21 @@ export class HttpExceptionFilter implements ExceptionFilter {
 
     const traceId = getTraceId(request);
     const { status, body } = this.normalize(exception);
-    if (status === 413 && body.code === ERROR_CODES.PAYLOAD_TOO_LARGE && request.is("multipart/form-data")) {
+    if (
+      status === 413 &&
+      body.code === ERROR_CODES.PAYLOAD_TOO_LARGE &&
+      request.is("multipart/form-data")
+    ) {
       body.code = ERROR_CODES.FILE_TOO_LARGE;
       body.message = "文件超过上传大小限制。";
     }
 
     if (status >= 500) {
-      this.logger.error(
-        `${status} ${body.code} ${body.message}`,
-        exception instanceof Error ? exception.stack : undefined,
-      );
+      this.observability.httpRequestFailed({
+        status,
+        code: body.code,
+        traceId,
+      });
     }
 
     const payload = {
@@ -107,8 +109,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
         status: exception.graphError?.httpStatus ?? 422,
         body: {
           code:
-            exception.graphError?.errorCode ??
-            ERROR_CODES.VALIDATION_FAILED,
+            exception.graphError?.errorCode ?? ERROR_CODES.VALIDATION_FAILED,
           message: exception.message,
           errors: toFieldErrors(exception.issues),
         },

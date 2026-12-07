@@ -8,12 +8,20 @@ import { AgentRunModule } from "./modules/run/agent-run.module.js";
 import { AuthModule } from "./modules/auth/auth.module.js";
 import { SystemController } from "./modules/system/system.controller.js";
 import { WorkspaceModule } from "./modules/workspace/workspace.module.js";
+import { ObservabilityModule } from "./observability/observability.module.js";
 
 /**
  * AgentRunModule 提供由认证后的会话与运行接口调用的应用服务。
  */
 @Module({
-  imports: [DatabaseModule, InfraModule, AuthModule, WorkspaceModule, AgentRunModule],
+  imports: [
+    ObservabilityModule,
+    DatabaseModule,
+    InfraModule,
+    AuthModule,
+    WorkspaceModule,
+    AgentRunModule,
+  ],
   controllers: [SystemController],
   providers: [
     { provide: APP_PIPE, useClass: ZodValidationPipe },

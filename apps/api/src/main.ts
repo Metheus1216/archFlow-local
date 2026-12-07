@@ -1,43 +1,32 @@
 import "reflect-metadata";
-import { Logger, RequestMethod } from "@nestjs/common";
-import { NestFactory } from "@nestjs/core";
-import type { NestExpressApplication } from "@nestjs/platform-express";
-import type { NextFunction, Request, Response } from "express";
-import { AppModule } from "./app.module.js";
-import { getTraceId } from "./common/api-response.js";
+import * as tls from "node:tls";
+import pino from "pino";
+import { createApiApplication } from "./bootstrap.js";
 import { loadEnv } from "./config/env.js";
 
-const logger = new Logger("Bootstrap");
+const logger = pino({
+  level: process.env.NODE_ENV === "test" ? "silent" : "info",
+  base: undefined,
+});
 
 const bootstrap = async (): Promise<void> => {
   const env = loadEnv();
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
-
-  app.use((request: Request, response: Response, next: NextFunction) => {
-    response.setHeader("X-Trace-Id", getTraceId(request));
-    next();
-  });
-  app.setGlobalPrefix("api/v1", {
-    exclude: [
-      { path: "health", method: RequestMethod.GET },
-      { path: "ready", method: RequestMethod.GET },
-    ],
-  });
-  app.enableCors({
-    origin: env.WEB_ORIGIN,
-    credentials: true,
-    exposedHeaders: ["X-Trace-Id", "Retry-After"],
-  });
-  app.useBodyParser("json", { limit: "1mb" });
-  app.enableShutdownHooks();
-
+  // Node has already read its startup flags when loadEnv loads the local file.
+  if (process.env.NODE_USE_SYSTEM_CA === "1") {
+    if (typeof tls.getCACertificates === "function" && typeof tls.setDefaultCACertificates === "function") {
+      tls.setDefaultCACertificates([...new Set([
+        ...tls.getCACertificates("default"),
+        ...tls.getCACertificates("system"),
+      ])]);
+    } else {
+      logger.warn({ event: "api.tls.system_ca_unavailable" });
+    }
+  }
+  const app = await createApiApplication({ webOrigin: env.WEB_ORIGIN });
   await app.listen(env.PORT, env.HOST);
 };
 
-void bootstrap().catch((error: unknown) => {
-  logger.error(
-    "API 启动失败",
-    error instanceof Error ? error.stack : String(error),
-  );
+void bootstrap().catch(() => {
+  logger.error({ event: "api.bootstrap.failed" });
   process.exit(1);
 });
