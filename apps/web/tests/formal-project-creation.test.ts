@@ -112,21 +112,29 @@ it("opens the initial conversation after safely retrying a partially completed f
   }
 });
 
-it("reports an unavailable formal delete before updating the project cache or fetching", async () => {
+it("deletes a formal project through the authenticated API and updates the project cache", async () => {
   vi.stubEnv("NEXT_PUBLIC_API_BASE_URL", BASE_URL);
   vi.stubGlobal("location", new URL("https://app.example.test"));
-  const fetcher = vi.fn();
+  const fetcher = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async (url, init) => {
+    expect(url).toBe(`${BASE_URL}/projects/${PROJECT.id}`);
+    expect(init?.method).toBe("DELETE");
+    return new Response(null, { status: 204 });
+  });
   vi.stubGlobal("fetch", fetcher);
   const { useDeleteProject } = await import("../hooks/use-delete-project-items");
   const queryClient = new QueryClient();
-  const cacheWrite = vi.spyOn(queryClient, "setQueryData");
+  queryClient.setQueryData(projectQueryKey, {
+    items: [{ ...PROJECT, lastActiveConversationId: null, conversations: [], assets: [], files: [] }],
+    nextCursor: null,
+    hasMore: false,
+  });
   const { mutateAsync } = readHook(queryClient, useDeleteProject);
 
   try {
-    await expect(mutateAsync({ projectId: PROJECT.id, name: PROJECT.name, isActive: true }))
-      .rejects.toThrow(/正式工作台暂未接入/);
-    expect(cacheWrite).not.toHaveBeenCalled();
-    expect(fetcher).not.toHaveBeenCalled();
+    await expect(mutateAsync({ projectId: PROJECT.id, name: PROJECT.name, isActive: false }))
+      .resolves.toBeUndefined();
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(queryClient.getQueryData<{ items: ProjectNode[] }>(projectQueryKey)?.items).toEqual([]);
   } finally {
     queryClient.clear();
   }

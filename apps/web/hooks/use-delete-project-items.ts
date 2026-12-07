@@ -4,7 +4,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import type { Page, ProjectNode } from "@arch-flow/shared";
-import { FORMAL_API_ENABLED, requestApiVoid } from "@/lib/api-client";
+import { apiPath, requestApiVoid } from "@/lib/api-client";
 import { discardCanvasDraftEdits } from "@/lib/canvas-draft-edits";
 import {
   conversationQueryKey,
@@ -42,8 +42,6 @@ const useOptimisticDelete = <TVariables extends { projectId: string }>({
   >({
     mutationFn,
     onMutate: async (variables) => {
-      if (FORMAL_API_ENABLED) throw new Error("正式工作台暂未接入删除操作。");
-
       await queryClient.cancelQueries({ queryKey: projectQueryKey });
       const previous =
         queryClient.getQueryData<Page<ProjectNode>>(projectQueryKey);
@@ -95,7 +93,7 @@ export const useDeleteProject = () => {
 
   return useOptimisticDelete<DeleteProjectVariables>({
     mutationFn: ({ projectId }) =>
-      requestApiVoid(`/api/mock/projects/${projectId}`, { method: "DELETE" }),
+      requestApiVoid(apiPath(`/projects/${projectId}`), { method: "DELETE" }),
     patch: () => null,
     successMessage: ({ name }) => `已删除项目“${name}”`,
     onDeleted: ({ projectId, isActive }, previous) => {
@@ -122,7 +120,7 @@ type DeleteFileVariables = {
 export const useDeleteFile = () =>
   useOptimisticDelete<DeleteFileVariables>({
     mutationFn: ({ projectId, fileId }) =>
-      requestApiVoid(`/api/mock/projects/${projectId}/files/${fileId}`, {
+      requestApiVoid(apiPath(`/projects/${projectId}/files/${fileId}`), {
         method: "DELETE",
       }),
     patch: (project, { fileId }) => ({
@@ -141,7 +139,7 @@ type DeleteAssetVariables = {
 export const useDeleteAsset = () =>
   useOptimisticDelete<DeleteAssetVariables>({
     mutationFn: ({ projectId, assetId }) =>
-      requestApiVoid(`/api/mock/projects/${projectId}/assets/${assetId}`, {
+      requestApiVoid(apiPath(`/projects/${projectId}/assets/${assetId}`), {
         method: "DELETE",
       }),
     patch: (project, { assetId }) => ({
@@ -164,7 +162,7 @@ export const useDeleteConversation = () => {
 
   return useOptimisticDelete<DeleteConversationVariables>({
     mutationFn: ({ conversationId }) =>
-      requestApiVoid(`/api/mock/conversations/${conversationId}`, {
+      requestApiVoid(apiPath(`/conversations/${conversationId}`), {
         method: "DELETE",
       }),
     patch: (project, { conversationId }) => {

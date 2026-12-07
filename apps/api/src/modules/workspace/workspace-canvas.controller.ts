@@ -7,8 +7,8 @@ import {
   IdempotencyKey,
   SaveDraftInput,
 } from "@arch-flow/shared";
-import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
-import { apiOk, getTraceId } from "../../common/api-response.js";
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put, Query, Req, UseGuards } from "@nestjs/common";
+import { apiNoContent, apiOk, getTraceId } from "../../common/api-response.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guard.js";
 import { WorkspaceCanvasService } from "./workspace-canvas.service.js";
@@ -58,6 +58,17 @@ export class WorkspaceCanvasController {
     @Query(new ZodValidationPipe(AssetDetailQuery)) query: AssetDetailQuery,
   ) {
     return apiOk(request, await this.canvas.getAsset(request.auth.userId, projectId, assetId, query.includeGraph));
+  }
+
+  @Delete("projects/:projectId/assets/:assetId")
+  @HttpCode(204)
+  async deleteAsset(
+    @Req() request: AuthenticatedRequest,
+    @Param("projectId", new ZodValidationPipe(Id)) projectId: string,
+    @Param("assetId", new ZodValidationPipe(Id)) assetId: string,
+  ) {
+    await this.canvas.deleteAsset(request.auth.userId, projectId, assetId);
+    return apiNoContent(request);
   }
 
   @Post("conversations/:conversationId/fork")

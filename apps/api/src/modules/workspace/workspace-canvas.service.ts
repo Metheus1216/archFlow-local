@@ -138,6 +138,19 @@ export class WorkspaceCanvasService {
       });
     });
 
+  deleteAsset = (ownerId: string, projectId: string, assetId: string) =>
+    this.database.dataSource.transaction(async (manager) => {
+      const project = await getWorkspaceProject(manager, ownerId, projectId, "pessimistic_read");
+      const asset = RESOURCE_UUID.safeParse(assetId).success && await manager.findOne(AssetEntity, {
+        where: { projectId: project.id, uuid: assetId },
+        withDeleted: true,
+        lock: { mode: "pessimistic_write" },
+      });
+      if (!asset) throw apiError(404, ERROR_CODES.ASSET_NOT_FOUND, "资产不存在。");
+      if (asset.deletedAt) return;
+      await manager.softDelete(AssetEntity, asset.id);
+    });
+
   forkConversation = (
     ownerId: string,
     conversationId: string,

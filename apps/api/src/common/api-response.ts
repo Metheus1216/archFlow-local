@@ -21,5 +21,9 @@ export const apiOk = <T>(request: Request, data: T, traceId = getTraceId(request
   return { code: ERROR_CODES.OK, message: "ok", data, traceId };
 };
 
+export const apiNoContent = (request: Request): void => {
+  request.res?.setHeader("X-Trace-Id", getTraceId(request));
+};
+
 export const apiError = (status: number, code: string, message: string): HttpException =>
   new HttpException({ code, message }, status);

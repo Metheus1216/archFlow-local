@@ -11,7 +11,9 @@ import {
 import {
   Body,
   Controller,
+  Delete,
   Get,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -19,7 +21,7 @@ import {
   Req,
   UseGuards,
 } from "@nestjs/common";
-import { apiOk, getTraceId } from "../../common/api-response.js";
+import { apiNoContent, apiOk, getTraceId } from "../../common/api-response.js";
 import { ZodValidationPipe } from "../../common/zod-validation.pipe.js";
 import { AuthGuard, type AuthenticatedRequest } from "../auth/auth.guard.js";
 import { IdempotencyHeader, respondToCreate } from "./workspace-http.js";
@@ -67,6 +69,16 @@ export class WorkspaceController {
     return apiOk(request, await this.workspace.updateProject(request.auth.userId, projectId, input));
   }
 
+  @Delete("projects/:projectId")
+  @HttpCode(204)
+  async deleteProject(
+    @Req() request: AuthenticatedRequest,
+    @Param("projectId", new ZodValidationPipe(Id)) projectId: string,
+  ) {
+    await this.workspace.deleteProject(request.auth.userId, projectId);
+    return apiNoContent(request);
+  }
+
   @Get("projects/:projectId/conversations")
   async listConversations(
     @Req() request: AuthenticatedRequest,
@@ -104,6 +116,27 @@ export class WorkspaceController {
     @Body(new ZodValidationPipe(UpdateConversationInput)) input: UpdateConversationInput,
   ) {
     return apiOk(request, await this.workspace.renameConversation(request.auth.userId, conversationId, input));
+  }
+
+  @Delete("conversations/:conversationId")
+  @HttpCode(204)
+  async deleteConversation(
+    @Req() request: AuthenticatedRequest,
+    @Param("conversationId", new ZodValidationPipe(Id)) conversationId: string,
+  ) {
+    await this.workspace.deleteConversation(request.auth.userId, conversationId);
+    return apiNoContent(request);
+  }
+
+  @Delete("projects/:projectId/files/:fileId")
+  @HttpCode(204)
+  async deleteFile(
+    @Req() request: AuthenticatedRequest,
+    @Param("projectId", new ZodValidationPipe(Id)) projectId: string,
+    @Param("fileId", new ZodValidationPipe(Id)) fileId: string,
+  ) {
+    await this.workspace.deleteFile(request.auth.userId, projectId, fileId);
+    return apiNoContent(request);
   }
 
   @Get("conversations/:conversationId/messages")

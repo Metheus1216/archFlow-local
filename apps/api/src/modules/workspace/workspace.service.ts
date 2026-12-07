@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import {
   AssetEntity,
   ConversationEntity,
   KnowledgeFileEntity,
   MessageEntity,
   ProjectEntity,
+  RunEntity,
   type UuidEntity,
 } from "@arch-flow/db";
 import {
@@ -24,10 +26,13 @@ import {
   type UpdateProjectInput,
 } from "@arch-flow/shared";
 import { Inject, Injectable } from "@nestjs/common";
-import type { EntityManager, EntityTarget } from "typeorm";
+import { In, type EntityManager, type EntityTarget } from "typeorm";
 import { z } from "zod";
 import { apiError } from "../../common/api-response.js";
 import { DatabaseService } from "../../database/database.service.js";
+import { RunEvents } from "../run/run-events.js";
+import { expireRun } from "../run/run-lifecycle.js";
+import { RUN_ACTIVE_STATUSES, snapshotRun, type RunSnapshot } from "../run/run-store.js";
 import { writeWorkspaceOnce, type WorkspaceWriteOptions } from "./workspace-idempotency.js";
 import { paginateWorkspaceRows } from "./workspace-pagination.js";
 
@@ -38,8 +43,12 @@ const RESOURCE_UUID = z.uuid();
 const DEFAULT_CONVERSATION_TITLE = "新会话";
 const LAST_MESSAGE_PREVIEW_LENGTH = 80;
 
+type RunExpirationResult = { busy: boolean; expiredRuns: RunSnapshot[] };
+
 const projectNotFound = () => apiError(404, ERROR_CODES.PROJECT_NOT_FOUND, "项目不存在。");
 const conversationNotFound = () => apiError(404, ERROR_CODES.CONVERSATION_NOT_FOUND, "会话不存在。");
+const fileNotFound = () => apiError(404, ERROR_CODES.FILE_NOT_FOUND, "项目资料不存在。");
+const conversationBusy = () => apiError(409, ERROR_CODES.CONVERSATION_BUSY, "会话仍有运行中的任务，请等待任务结束后再删除。");
 
 export const getWorkspaceProject = async (
   manager: EntityManager,
@@ -68,8 +77,9 @@ export const getWorkspaceConversation = async (
     .innerJoin(ProjectEntity, "project", "project.id = conversation.project_id")
     .addSelect("project.uuid", "project_uuid")
     .where("project.user_id = :ownerId", { ownerId })
+    .andWhere("project.deleted_at IS NULL")
     .andWhere("conversation.uuid = :conversationId", { conversationId });
-  if (write) query.setLock("pessimistic_write", undefined, ["conversation"]);
+  if (write) query.setLock("pessimistic_write", undefined, ["conversation", "project"]);
   const { entities, raw } = await query.getRawAndEntities<{ project_uuid: string }>();
   const conversation = entities[0];
   const projectUuid = raw[0]?.project_uuid;
@@ -150,7 +160,7 @@ const recentProjectRows = async <Row extends UuidEntity & { projectId: string }>
     FROM unnest(CAST(:projectIds AS bigint[])) AS scope(project_id)
     CROSS JOIN LATERAL (
       SELECT child.id FROM ${table} AS child
-      WHERE child.project_id = scope.project_id
+      WHERE child.project_id = scope.project_id AND child.deleted_at IS NULL
       ORDER BY child.updated_at DESC, child.id DESC LIMIT :childLimit
     ) AS recent
   )`, { projectIds, childLimit: PROJECT_TREE_ITEM_LIMIT })
@@ -169,7 +179,32 @@ const recentProjectRows = async <Row extends UuidEntity & { projectId: string }>
 
 @Injectable()
 export class WorkspaceService {
-  constructor(@Inject(DatabaseService) private readonly database: Pick<DatabaseService, "dataSource">) {}
+  constructor(
+    @Inject(DatabaseService) private readonly database: Pick<DatabaseService, "dataSource">,
+    @Inject(RunEvents) private readonly events: RunEvents = new RunEvents(),
+  ) {}
+
+  private expireActiveRuns = async (manager: EntityManager, activeRuns: RunEntity[]): Promise<RunExpirationResult> => {
+    const expiredRuns: RunSnapshot[] = [];
+    let busy = false;
+    for (const run of activeRuns) {
+      const sequence = this.events.sequence(run.uuid);
+      if (!(await expireRun(manager, run, sequence))) {
+        busy = true;
+        continue;
+      }
+      if (sequence > 0) {
+        const conversation = await manager.findOneByOrFail(ConversationEntity, { id: run.conversationId });
+        expiredRuns.push(await snapshotRun(manager, run, conversation));
+      }
+    }
+    return { busy, expiredRuns };
+  };
+
+  private publishExpirations = ({ busy, expiredRuns }: RunExpirationResult) => {
+    for (const snapshot of expiredRuns) this.events.settle(snapshot, snapshot.traceId ?? randomUUID());
+    if (busy) throw conversationBusy();
+  };
 
   listProjects = (ownerId: string, pagination: PaginationQuery) =>
     this.database.dataSource.transaction("REPEATABLE READ", async (manager) => {
@@ -234,6 +269,30 @@ export class WorkspaceService {
       if (input.description !== undefined) project.description = input.description;
       return toProject(await manager.save(ProjectEntity, project));
     });
+
+  deleteProject = async (ownerId: string, projectId: string) => {
+    const result = await this.database.dataSource.transaction(async (manager) => {
+      if (!RESOURCE_UUID.safeParse(projectId).success) throw projectNotFound();
+      const project = await manager.findOne(ProjectEntity, {
+        where: { userId: ownerId, uuid: projectId },
+        withDeleted: true,
+        lock: { mode: "pessimistic_write" },
+      });
+      if (!project) throw projectNotFound();
+      if (project.deletedAt) return { busy: false, expiredRuns: [] };
+
+      const activeRuns = await manager.getRepository(RunEntity)
+        .createQueryBuilder("run")
+        .innerJoin(ConversationEntity, "conversation", "conversation.id = run.conversation_id")
+        .where("conversation.project_id = :projectId", { projectId: project.id })
+        .andWhere("run.status IN (:...statuses)", { statuses: RUN_ACTIVE_STATUSES })
+        .getMany();
+      const expiration = await this.expireActiveRuns(manager, activeRuns);
+      if (!expiration.busy) await manager.softDelete(ProjectEntity, project.id);
+      return expiration;
+    });
+    this.publishExpirations(result);
+  };
 
   listConversations = (ownerId: string, projectId: string, pagination: PaginationQuery) =>
     this.database.dataSource.transaction("REPEATABLE READ", async (manager) => {
@@ -301,6 +360,45 @@ export class WorkspaceService {
       const { conversation, projectUuid } = await getWorkspaceConversation(manager, ownerId, conversationId, true);
       conversation.title = title;
       return toConversationMeta(await manager.save(ConversationEntity, conversation), projectUuid);
+    });
+
+  deleteConversation = async (ownerId: string, conversationId: string) => {
+    const result = await this.database.dataSource.transaction(async (manager) => {
+      if (!RESOURCE_UUID.safeParse(conversationId).success) throw conversationNotFound();
+      const query = manager.getRepository(ConversationEntity)
+        .createQueryBuilder("conversation")
+        .innerJoin(ProjectEntity, "project", "project.id = conversation.project_id")
+        .where("project.user_id = :ownerId", { ownerId })
+        .andWhere("project.deleted_at IS NULL")
+        .andWhere("conversation.uuid = :conversationId", { conversationId })
+        .withDeleted()
+        .setLock("pessimistic_write", undefined, ["conversation", "project"]);
+      const { entities } = await query.getRawAndEntities();
+      const conversation = entities[0];
+      if (!conversation) throw conversationNotFound();
+      if (conversation.deletedAt) return { busy: false, expiredRuns: [] };
+      const activeRuns = await manager.findBy(RunEntity, {
+        conversationId: conversation.id,
+        status: In(RUN_ACTIVE_STATUSES),
+      });
+      const expiration = await this.expireActiveRuns(manager, activeRuns);
+      if (!expiration.busy) await manager.softDelete(ConversationEntity, conversation.id);
+      return expiration;
+    });
+    this.publishExpirations(result);
+  };
+
+  deleteFile = (ownerId: string, projectId: string, fileId: string) =>
+    this.database.dataSource.transaction(async (manager) => {
+      const project = await getWorkspaceProject(manager, ownerId, projectId, "pessimistic_read");
+      const file = RESOURCE_UUID.safeParse(fileId).success && await manager.findOne(KnowledgeFileEntity, {
+        where: { projectId: project.id, uuid: fileId },
+        withDeleted: true,
+        lock: { mode: "pessimistic_write" },
+      });
+      if (!file) throw fileNotFound();
+      if (file.deletedAt) return;
+      await manager.softDelete(KnowledgeFileEntity, file.id);
     });
 
   listMessages = (ownerId: string, conversationId: string, pagination: MessageListQuery) =>
